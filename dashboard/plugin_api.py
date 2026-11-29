@@ -24,6 +24,9 @@ them. Nothing new listens on the network.
     GET  /mutes     the muted chats
     POST /mute      mutes a chat for a while or until unmuted, or unmutes it
     /pulse...       Pulse, the assistant that speaks first (pulse_api.py lists its routes)
+    GET  /memory    a profile's memory, entry by entry (MEMORY.md: what the agent learned; USER.md: what it knows of the user)
+    POST /memory    adds, corrects or forgets one entry, through Hermes' own memory store (memory_files.py)
+    GET  /reply-speed  how fast a chat's newest replies were written (tokens per second), reply_speed.py
     POST /answer    deny one waiting approval (the "Deny" button of a notification). It can never allow one:
                     allowing is done in the app, on the card that shows the whole command, behind the fingerprint.
 
@@ -58,7 +61,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "pairing")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "pairing", "memory_files", "reply_speed")})
 
 
 lib = _library()
@@ -284,6 +287,51 @@ async def get_artifacts(response: Response, profile: str = "default", before: in
     finally:
         _artifacts_slots.release()
     return {"ok": True, **page}
+
+
+# ------------------------------------------------------------ the agent's memory, entry by entry
+# memory_files.py: reads both files of a profile; a change goes through Hermes' own MemoryStore (its lock, its limits,
+# its scan of new text), the same rules the agent obeys. `entry` names the exact entry the app showed.
+
+
+def _memory_profile(value: Any) -> str:
+    return value if isinstance(value, str) and value else "default"
+
+
+@router.get("/memory")
+async def get_memory(response: Response, profile: str = "default") -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    home = _profile_home(_memory_profile(profile))
+    return {"ok": True, **await asyncio.to_thread(lambda: lib.memory_files.read(home))}
+
+
+@router.post("/memory")
+async def post_memory(request: Request, response: Response) -> Dict[str, Any]:
+    """{profile, target: memory|user, action: add|replace|remove, entry?, text?}: the files as they are after it."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    home = _profile_home(_memory_profile(body.get("profile")))
+    try:
+        return await asyncio.to_thread(lambda: lib.memory_files.change(home, body))
+    except lib.memory_files.MemoryError_ as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    except Exception as error:  # noqa: BLE001 - e.g. Hermes refusing to switch profile scope in this process
+        raise HTTPException(status_code=409, detail=f"Hermes did not take the change: {type(error).__name__}") from None
+
+
+# ------------------------------------------------------------ reply speed
+# reply_speed.py (after Hermes Conduit's notifier, MIT): each turn's output tokens over the time the model spent writing.
+
+
+@router.get("/reply-speed")
+async def get_reply_speed(response: Response, session_id: str, profile: str = "default") -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    home = _profile_home(_memory_profile(profile))
+    turns = await asyncio.to_thread(lambda: lib.reply_speed.ReplySpeedStore(home).recent(session_id))
+    return {"ok": True, "tokens_per_s": turns[0]["tokens_per_s"] if turns else None, "turns": turns}
 
 
 # ------------------------------------------------------------ suggested replies and step summaries

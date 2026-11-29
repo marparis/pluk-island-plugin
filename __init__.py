@@ -45,9 +45,43 @@ def _profile() -> str:
     return _registered_profile
 
 
+def _read_title(home: Any, key: str) -> Any:
+    """The stored title of session `key` in the profile at `home`, through whichever door this Hermes has.
+
+    Since Hermes' storage split (its canary of 2026-11-18, in 0.23.3) sessions sit behind the storage interface
+    (``persistence_assembly``) and ``hermes_state.SessionDB`` is a stand-in without ``get_session_title``, removed in
+    v0.27.0; an older Hermes has only ``SessionDB``. Read as hermes-conduit-notifier's hermes_store.py reads it (MIT,
+    see LICENSE-CONDUIT): a read-only reader handle pinned to the profile's folder."""
+    import importlib
+    from pathlib import Path
+
+    try:
+        assembly = importlib.import_module("persistence_assembly")
+    except ImportError:
+        assembly = None
+    opener = getattr(assembly, "open_persistence_reader", None)
+    if callable(opener):
+        with opener(Path(home)) as store:
+            getter = getattr(store.sessions, "get_title", None)
+            if callable(getter):
+                return getter(key)
+            record = store.sessions.get(key)
+            return None if record is None else (record.as_session_row() or {}).get("title")
+    from hermes_state import SessionDB
+
+    db = SessionDB(db_path=Path(home) / "state.db")
+    try:
+        getter = getattr(db, "get_session_title", None)
+        return getter(key) if getter else None
+    finally:
+        closer = getattr(db, "close", None)
+        if closer:
+            closer()
+
+
 def _session_title(key: str) -> str:
-    """The session's title, or "". Read as hermes-conduit-notifier's session_titles.py reads it: the path is
-    pinned to the profile's own state.db, since a hook can run off the turn's thread. Never raises."""
+    """The session's title, or "". The path is pinned to the profile's own store, since a hook can run off the
+    turn's thread (as hermes-conduit-notifier's session_titles.py does). Never raises."""
     if not key:
         return ""
     try:
@@ -60,16 +94,7 @@ def _session_title(key: str) -> str:
             hit = _titles.get(entry)
             if hit and now - hit[0] < TITLE_CACHE_S:
                 return hit[1]
-        from hermes_state import SessionDB
-
-        db = SessionDB(db_path=home / "state.db")
-        try:
-            getter = getattr(db, "get_session_title", None)
-            value = getter(key) if getter else None
-        finally:
-            closer = getattr(db, "close", None)
-            if closer:
-                closer()
+        value = _read_title(home, key)
         value = value.strip() if isinstance(value, str) else ""
         if value:
             with _titles_lock:
@@ -98,6 +123,21 @@ def _quiet(name: str, function: Any) -> Any:
     return call
 
 
+def _post_api_request(**kwargs: Any) -> None:
+    """Each model call's tokens and writing time, added to its turn's (reply_speed.py, after Hermes Conduit's notifier,
+    MIT): the apps show how fast a reply was written when the user turns it on. Never breaks the turn."""
+    try:
+        from hermes_constants import get_hermes_home
+
+        from . import reply_speed
+
+        reply_speed.ReplySpeedStore(get_hermes_home()).add_call(
+            kwargs.get("session_id"), kwargs.get("turn_id"), kwargs.get("started_at"), kwargs.get("ended_at"),
+            kwargs.get("first_chunk_at"), kwargs.get("usage"))
+    except Exception:  # noqa: BLE001 - a hook must never break the turn
+        logger.debug("pluk_notify: no reply speed for this call", exc_info=True)
+
+
 def register(ctx: Any) -> None:
     global _hooks, _registered_profile
     from . import delivery
@@ -118,6 +158,10 @@ def register(ctx: Any) -> None:
             ctx.register_hook(name, _quiet(name, getattr(_hooks, name)))
         except Exception:  # noqa: BLE001 - an older Hermes without this hook: the others still work
             logger.info("pluk_notify: this Hermes has no %s hook", name)
+    try:
+        ctx.register_hook("post_api_request", _quiet("post_api_request", _post_api_request))
+    except Exception:  # noqa: BLE001 - an older Hermes without this hook: no reply speed, nothing else changes
+        logger.info("pluk_notify: this Hermes has no post_api_request hook")
     for name in ACTIVITY_HOOKS:
         try:
             ctx.register_hook(name, _quiet(name, None))
