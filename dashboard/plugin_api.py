@@ -74,7 +74,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories")})
 
 
 lib = _library()
@@ -419,6 +419,57 @@ async def get_reply_speed(response: Response, session_id: str, profile: str = "d
     home = _profile_home(_memory_profile(profile))
     turns = await asyncio.to_thread(lambda: lib.reply_speed.ReplySpeedStore(home).recent(session_id))
     return {"ok": True, "tokens_per_s": turns[0]["tokens_per_s"] if turns else None, "turns": turns}
+
+
+# ------------------------------------------------------------ chat categories
+# chat_categories.py (after Hermes Conduit's, MIT): the user's folders for their chats, the same on every device.
+_categories_lock = threading.Lock()
+
+
+@router.get("/chat-categories")
+async def get_chat_categories(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, **await asyncio.to_thread(lambda: lib.chat_categories.read(lib.store.data_dir()))}
+
+
+@router.post("/chat-categories")
+async def post_chat_categories(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request, limit=512 * 1024)
+
+    def save() -> Dict[str, Any]:
+        with _categories_lock:
+            return lib.chat_categories.write(lib.store.data_dir(), body)
+
+    try:
+        return {"ok": True, **await asyncio.to_thread(save)}
+    except lib.chat_categories.CategoryError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+
+
+# ------------------------------------------------------------ context before the first message
+# context_baseline.py (after Hermes Conduit's notifier, MIT): Hermes' `prompt-size` for the profile, in a process of its
+# own, against the model's window; asked by the apps' context ring for a chat that has no message yet.
+_baseline_slots = threading.BoundedSemaphore(2)
+
+
+@router.get("/context/baseline")
+async def get_context_baseline(response: Response, profile: str = "default", model: str = "", provider: str = "") -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    if not _baseline_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Still measuring; try again shortly")
+    home = _profile_home(_memory_profile(profile))
+    try:
+        return {"ok": True, **await asyncio.wait_for(asyncio.to_thread(lambda: lib.context_baseline.read(home, model, provider)), timeout=60.0)}
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Measuring the context took too long") from None
+    except lib.context_baseline.BaselineError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    finally:
+        _baseline_slots.release()
 
 
 # ------------------------------------------------------------ suggested replies and step summaries
