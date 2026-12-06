@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 import tempfile
 import threading
 import time
@@ -44,6 +45,7 @@ from typing import Any, Callable, Dict
 from fastapi import APIRouter, HTTPException, Request, Response
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # Room for the note to Pulse beside the other settings (pulse_control.NOTE_LIMIT characters, each up to twelve bytes
 # once JSON-escaped).
@@ -101,6 +103,9 @@ async def _route(action: Callable[[Any, Any, Any], Any], reads_only: bool = Fals
         raise
     except ImportError as exc:
         raise HTTPException(status_code=501, detail=f"This Hermes lacks what Pulse needs: {exc}", headers=NO_STORE) from None
+    except Exception as exc:  # noqa: BLE001 - any other failure: written to Hermes' log, its kind told to the app
+        logger.exception("pluk_notify: a Pulse call failed")
+        raise HTTPException(status_code=500, detail={"code": "error", "error": type(exc).__name__}, headers=NO_STORE) from None
 
 
 async def _body(request: Request) -> Dict[str, Any]:

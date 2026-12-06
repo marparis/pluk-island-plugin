@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,16 @@ def register(ctx: Any) -> None:
         _registered_profile = ctx.profile_name or "default"
     except Exception:  # noqa: BLE001
         _registered_profile = "default"
+    # The Dashboard's password sign-in gets a fixed signing key once, so a restart no longer signs the apps out
+    # (signin_key.py): nothing to type on the server.
+    try:
+        from hermes_constants import get_process_hermes_home
+
+        from . import signin_key
+
+        signin_key.ensure(Path(get_process_hermes_home()))
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the Dashboard's signing key was not checked")
     # Pulse, taken from Hermes Conduit (pulse/, pulse_hooks.py): off unless turned on in the apps
     from . import pulse_hooks
 
