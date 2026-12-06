@@ -74,7 +74,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks")})
 
 
 lib = _library()
@@ -446,6 +446,25 @@ async def post_chat_categories(request: Request, response: Response) -> Dict[str
     try:
         return {"ok": True, **await asyncio.to_thread(save)}
     except lib.chat_categories.CategoryError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+
+
+# ------------------------------------------------------------ a chat's Kanban cards
+# chat_tasks.py (after Hermes Conduit's notifier, MIT): the cards a chat put on the boards, for the line above the
+# composer ("Kanban · 2 of 10 running"). Read when an app asks, while that chat shows.
+CHAT_TASKS_TIMEOUT_S = 10.0
+
+
+@router.get("/chat-tasks")
+async def get_chat_tasks(response: Response, profile: str = "default", session_id: str = "") -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    home = _profile_home(_memory_profile(profile))
+    try:
+        return {"ok": True, **await asyncio.wait_for(asyncio.to_thread(lambda: lib.chat_tasks.read(home, session_id)), timeout=CHAT_TASKS_TIMEOUT_S)}
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Reading the chat's Kanban cards took too long") from None
+    except lib.chat_tasks.ChatTasksError as error:
         raise HTTPException(status_code=error.status, detail=str(error)) from None
 
 
