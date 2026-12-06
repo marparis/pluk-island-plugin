@@ -13,6 +13,17 @@ them. Nothing new listens on the network.
     GET  /settings  what the user chose on the server's side (calls on or off)
     POST /settings  changes it
     POST /voice/token  a single-use Gemini Live token for the voice companion (the Google key stays on this host)
+    GET  /voice/modes  the ways this host can call an agent (Classic, Gemini Live, Qwen Live), each available or not
+                       with a reason code; never a key (voice_modes.py)
+    POST /voice/qwen-token  a temporary Alibaba Cloud key for one Qwen Live call (the DashScope key stays on this host)
+    POST /voice/gpt-session the app's WebRTC offer for one GPT-Live call, started here on the ChatGPT sign-in or the
+                            OpenAI key the config allows (gpt_live.py); OpenAI's answer back, never a credential
+    WS   /voice/grok-socket one Grok Live call, relayed to xAI with this host's SuperGrok sign-in or XAI_API_KEY added
+                            on the way (grok_live.py); behind the Dashboard's WebSocket sign-in, never a credential back
+    WS   /voice/local-socket one Local Live call, relayed to the user's own speech server (local_live.py); its turns
+                            come back on it as pluk.turn, the app streams the agent's reply as pluk.turn.delta
+    GET  /voice/local/v1/models, POST /voice/local/v1/chat/completions  the speech server's "model address": only with
+                            the speech server's key (the Dashboard's token routes), each turn answered by the agent
     POST /update    the app brings a newer version of this plugin (every release of the app carries one); it is
                     checked, written, and each Hermes service restarts itself when it is idle (updater.py)
     GET  /artifacts what a profile's chats produced: files sent or written, pages, attachments, links
@@ -24,11 +35,13 @@ them. Nothing new listens on the network.
     GET  /mutes     the muted chats
     POST /mute      mutes a chat for a while or until unmuted, or unmutes it
     /pulse...       Pulse, the assistant that speaks first (pulse_api.py lists its routes)
+    /workstreams... a bot's work: its workstreams, their settings and the user's actions on them (work_api.py)
     GET  /memory    a profile's memory, entry by entry (MEMORY.md: what the agent learned; USER.md: what it knows of the user)
     POST /memory    adds, corrects or forgets one entry, through Hermes' own memory store (memory_files.py)
     GET  /reply-speed  how fast a chat's newest replies were written (tokens per second), reply_speed.py
-    POST /answer    deny one waiting approval (the "Deny" button of a notification). It can never allow one:
-                    allowing is done in the app, on the card that shows the whole command, behind the fingerprint.
+    POST /answer    deny one waiting approval (the "Deny" button of a notification), or allow it once ("Approve",
+                    after Conduit 0.216): only with the whole command the notification showed, the same as the one
+                    waiting, and only a short one; the phone asks for its unlock (fingerprint or code) before sending.
 
 Hermes loads this file by path, outside any package, so the plugin's own
 modules (one folder up) are loaded here as a private package (the way
@@ -48,7 +61,7 @@ import time
 import types
 from typing import Any, Dict
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket
 
 _PACKAGE = "_pluk_notify_lib"
 
@@ -61,19 +74,21 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "pairing", "memory_files", "reply_speed")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat")})
 
 
 lib = _library()
 router = APIRouter()
 # Pulse's routes (pulse_api.py, after Hermes Conduit's; MIT, (c) 2026 Hermes Conduit contributors)
 router.include_router(lib.pulse_api.router)
+# Bot workstreams' routes (work_api.py, after Hermes Conduit's; MIT, (c) 2026 Hermes Conduit contributors)
+router.include_router(lib.work_api.router)
 # Pairing the PC with the phone (pairing.py): the claim route accepts the pairing secret, and only that
 PAIRING_READY = lib.pairing.register()
 
 MAX_BODY = 16 * 1024
 # The whole plugin, as base64 in JSON.
-MAX_UPDATE_BODY = 3 * 1024 * 1024
+MAX_UPDATE_BODY = 6 * 1024 * 1024
 try:
     lib.updater.start_watch()  # the Dashboard's own service restarts itself too, when no turn runs in it
 except Exception:  # noqa: BLE001
@@ -140,6 +155,78 @@ async def post_voice_token(response: Response) -> Dict[str, Any]:
         return {"ok": True, **(await asyncio.to_thread(lib.gemini.mint))}
     except lib.gemini.TokenError as error:
         raise HTTPException(status_code=error.status, detail=str(error), headers={"Cache-Control": "no-store"}) from None
+
+
+@router.get("/voice/modes")
+async def get_voice_modes(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "modes": await asyncio.to_thread(lib.voice_modes.modes)}
+
+
+@router.post("/voice/qwen-token")
+async def post_qwen_token(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("voice")
+    try:
+        return {"ok": True, **(await asyncio.to_thread(lib.voice_modes.mint_qwen))}
+    except lib.gemini.TokenError as error:
+        raise HTTPException(status_code=error.status, detail=str(error), headers={"Cache-Control": "no-store"}) from None
+
+
+@router.post("/voice/gpt-session")
+async def post_gpt_session(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("voice")
+    body = await _body(request, 128 * 1024)
+    try:
+        return {"ok": True, **(await asyncio.to_thread(lambda: lib.gpt_live.create_session(body)))}
+    except lib.gemini.TokenError as error:
+        raise HTTPException(status_code=error.status, detail=str(error), headers={"Cache-Control": "no-store"}) from None
+
+
+@router.websocket("/voice/grok-socket")
+async def grok_socket(ws: WebSocket) -> None:
+    await lib.grok_live.serve(ws)
+
+
+# The speech server's warmup may ask for a turn as soon as it starts: its key works from the Dashboard's start.
+lib.local_live.start_auth()
+
+
+@router.websocket("/voice/local-socket")
+async def local_socket(ws: WebSocket) -> None:
+    await lib.local_live.serve(ws)
+
+
+def _speech_server(request: Request) -> None:
+    lib.local_live.start_auth()
+    if not lib.local_live.is_speech_server(request):
+        raise HTTPException(status_code=401, detail="The speech server's Local Live key is required", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/voice/local/v1/models")
+async def get_local_models(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _speech_server(request)
+    return lib.local_live.models()
+
+
+@router.post("/voice/local/v1/chat/completions")
+async def post_local_completion(request: Request) -> Any:
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    _speech_server(request)
+    body = await _body(request, lib.local_live.MAX_BODY_BYTES)
+    try:
+        status, answer = await lib.local_live.completion(body)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error), headers={"Cache-Control": "no-store"}) from None
+    except lib.gemini.TokenError:
+        raise HTTPException(status_code=429, detail="Too many Local Live turns; try again shortly", headers={"Cache-Control": "no-store"}) from None
+    if isinstance(answer, dict):
+        return JSONResponse(answer, status_code=status, headers={"Cache-Control": "no-store"})
+    return StreamingResponse(answer, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/status")
@@ -426,6 +513,47 @@ async def get_mutes(response: Response) -> Dict[str, Any]:
     return {"ok": True, "mutes": out}
 
 
+@router.post("/in-use")
+async def post_in_use(request: Request, response: Response) -> Dict[str, Any]:
+    """{device: "island" | "cockpit", hold_s: 0..600}: the user is at the computer for that long (0: no longer), so a
+    chat's reply sends no push to the phone meanwhile (in_use.py, after Hermes Conduit's; MIT)."""
+    _no_store(response)
+    _limited("read")
+    body = await _body(request)
+    try:
+        device, hold = lib.in_use.parse(body)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    held = await asyncio.to_thread(lambda: lib.in_use.mark(lib.store.data_dir(), device, hold))
+    return {"ok": True, "in_use": held}
+
+
+@router.get("/cron-act")
+async def get_cron_act(response: Response) -> Dict[str, Any]:
+    """The scheduled jobs delivered to a Bot Chat that the bot acts on; any other just shows its report there, with no
+    model call (cron_bot_chat.py, after Hermes Conduit's; MIT). [supported]: whether this Hermes can show a note."""
+    _no_store(response)
+    _limited("read")
+    acting = await asyncio.to_thread(lambda: sorted(lib.store.Store().cron_act()))
+    return {"ok": True, "act": acting, "supported": lib.cron_bot_chat.supported()}
+
+
+@router.post("/cron-act")
+async def post_cron_act(request: Request, response: Response) -> Dict[str, Any]:
+    """{job_id, act: true | false}: the bot acts on this job's reports (a turn), or they just show in its Bot Chat."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    act = body.get("act")
+    if not isinstance(act, bool):
+        raise HTTPException(status_code=400, detail="`act` is true or false")
+    try:
+        await asyncio.to_thread(lambda: lib.store.Store().set_cron_act(body.get("job_id"), act))
+    except lib.store.StoreError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    return {"ok": True, "act": act}
+
+
 # How long a mute lasts, as the apps offer it (minutes; 0 is until unmuted).
 MUTE_SPANS = {15, 60, 24 * 60, 0}
 
@@ -471,7 +599,11 @@ async def post_telegram(request: Request, response: Response) -> Dict[str, Any]:
     return {"ok": True}
 
 
-def deny_here(entry: Dict[str, Any], reason: str) -> bool:
+# The longest command the notification shows whole, and so the longest that can be allowed from it.
+APPROVE_COMMAND_CHARS = 300
+
+
+def deny_here(entry: Dict[str, Any], reason: str, choice: str = "deny") -> bool:
     """Denies the approval [entry] names if it waits in THIS process (a session the Dashboard itself runs). One that
     waits in another process (a profile's own gateway serving Telegram) is not reachable from here: False, and the
     app then says to answer it where its conversation runs. Uses Hermes' own approval queue, the way its
@@ -496,6 +628,8 @@ def deny_here(entry: Dict[str, Any], reason: str) -> bool:
     target = same[0] if len(same) == 1 else pending[0]
     request_id = target.get("request_id") if isinstance(target.get("request_id"), str) else None
     try:
+        if choice == "once":
+            return int(approval.resolve_gateway_approval(session_key, "once", request_id=request_id) or 0) > 0
         return int(approval.resolve_gateway_approval(session_key, "deny", reason=reason or None, request_id=request_id) or 0) > 0
     except Exception:  # noqa: BLE001
         return False
@@ -506,11 +640,18 @@ async def post_answer(request: Request, response: Response) -> Dict[str, Any]:
     _no_store(response)
     _limited("answer")
     body = await _body(request)
-    if body.get("choice") != "deny":
-        raise HTTPException(status_code=400, detail="Only a denial can be sent here; allowing is done on the card, in the app")
+    choice = body.get("choice")
+    if choice not in ("deny", "once"):
+        raise HTTPException(status_code=400, detail="choice is deny or once")
     entry = await asyncio.to_thread(lambda: lib.store.Store().get_waiting(body.get("request_id")))
     if entry is None or entry.get("kind") != "approval":
         return {"ok": True, "handled": False, "why": "gone"}
+    if choice == "once":
+        # Allowed only what the notification showed whole: the same command, short enough to be read there.
+        shown = body.get("command")
+        waiting = str(entry.get("command") or "")
+        if not isinstance(shown, str) or not waiting or shown != waiting or len(waiting) > APPROVE_COMMAND_CHARS:
+            return {"ok": True, "handled": False, "why": "in_app"}
     reason = lib.events.clean(body.get("reason"), 500)
-    handled = await asyncio.to_thread(deny_here, entry, reason)
+    handled = await asyncio.to_thread(deny_here, entry, reason, choice)
     return {"ok": True, "handled": bool(handled), "why": "" if handled else "elsewhere"}

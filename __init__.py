@@ -26,7 +26,7 @@ _titles_lock = threading.Lock()
 TITLE_CACHE_S = 30.0
 
 HOOKS = ("pre_tool_call", "post_llm_call", "on_session_end", "pre_approval_request", "post_approval_response",
-         "on_human_input_request", "on_human_input_resolved", "subagent_start")
+         "on_human_input_request", "on_human_input_resolved", "subagent_start", "post_tool_call")
 # Heard only to know that a turn runs in this process, so the plugin never restarts a service in the middle of one
 # (updater.py). A Hermes without them is fine: the hooks above say it too.
 ACTIVITY_HOOKS = ("on_session_start", "pre_llm_call")
@@ -151,8 +151,51 @@ def register(ctx: Any) -> None:
     from . import pulse_hooks
 
     pulse_on = pulse_hooks.register(ctx)
+    if pulse_on:
+        # Pulse's own turns stay out of Hermes' memory: the memory provider and the background review that writes
+        # MEMORY.md and USER.md (pulse/memory_fence.py, taken from Hermes Conduit, MIT)
+        try:
+            from .pulse import memory_fence
+
+            memory_fence.install()
+        except Exception:  # noqa: BLE001 - the notifications do not depend on it
+            logger.warning("pluk_notify: Pulse's memory fence did not go on", exc_info=True)
+    # The injection guard (guard.py, after Dictator's idea): its own hooks, since a block must reach Hermes
+    try:
+        from . import guard
+
+        guard.register(ctx)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the injection guard did not start", exc_info=True)
+    from . import push_place
+
+    def _at_computer() -> bool:
+        from . import in_use
+        from .store import data_dir
+
+        return in_use.in_use(data_dir())
+
+    # Bot workstreams (work_hooks.py, taken from Hermes Conduit, MIT): their tools and hooks; off for every bot until
+    # `hermes -p <bot> pluk-notify work on`, so they cost nothing for a bot without work.
+    from . import work_hooks
+
+    work_on = False
+    try:
+        work_on = work_hooks.register(ctx, is_child=lambda session_id: _hooks is not None and _hooks._is_child(str(session_id or "")))
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: bot workstreams were not registered", exc_info=True)
     _hooks = Hooks(enqueue=delivery.enqueue, profile=_profile, title=_session_title,
-                   gate=pulse_hooks.gate if pulse_on else None)
+                   gate=pulse_hooks.gate if pulse_on else None, work=work_hooks.gate if work_on else None, in_use=_at_computer,
+                   place=push_place.place, root=push_place.chat_root)
+    if pulse_on:
+        # "@pulse, remind me Friday…": the user adds to Pulse from any chat (pulse/pulse_asks.py, taken from Conduit)
+        try:
+            from .pulse import pulse_asks
+
+            hooks = _hooks
+            pulse_asks.register(ctx, is_child=lambda session_id: hooks._is_child(str(session_id or "")))
+        except Exception:  # noqa: BLE001 - the notifications do not depend on it
+            logger.warning("pluk_notify: the Add to Pulse tool was not registered", exc_info=True)
     for name in HOOKS:
         try:
             ctx.register_hook(name, _quiet(name, getattr(_hooks, name)))
@@ -174,6 +217,14 @@ def register(ctx: Any) -> None:
     except Exception:  # noqa: BLE001 - the notifications do not depend on the plugin updating itself
         logger.info("pluk_notify: the update watch did not start", exc_info=True)
     _register_call_tool(ctx)
+    _register_progress_tool(ctx)
+    try:
+        # A scheduled job delivered to a Bot Chat just shows its report there, no turn (cron_bot_chat.py, after Conduit)
+        from . import cron_bot_chat
+
+        cron_bot_chat.install()
+    except Exception:  # noqa: BLE001 - Hermes' own delivery stays
+        logger.info("pluk_notify: cron reports keep Hermes' own Bot Chat delivery", exc_info=True)
     if hasattr(ctx, "on_unload"):
         try:
             ctx.on_unload(_unload)
@@ -256,8 +307,27 @@ def _register_call_tool(ctx: Any) -> None:
         logger.info("pluk_notify: the call tool was not registered", exc_info=True)
 
 
+def _register_progress_tool(ctx: Any) -> None:
+    """The agent's "only a progress update" (progress_only.py, after Hermes Conduit's progress_only; MIT)."""
+    if not hasattr(ctx, "register_tool"):
+        return
+    from . import progress_only
+
+    tool = {"name": progress_only.TOOL, "toolset": "pluk", "schema": progress_only.SCHEMA, "handler": progress_only.handler}
+    try:
+        try:
+            ctx.register_tool(**tool, description=progress_only.SCHEMA["description"], emoji="\u23f3")
+        except TypeError:  # a Hermes without the display fields
+            ctx.register_tool(**tool)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on the tool
+        logger.info("pluk_notify: the progress-only tool was not registered", exc_info=True)
+
+
 def _unload() -> None:
-    from . import delivery
+    from . import cron_bot_chat, delivery, work_hooks
+
+    cron_bot_chat.uninstall()
+    work_hooks.unload()
 
     if _hooks is not None:
         _hooks.unload()
@@ -265,3 +335,9 @@ def _unload() -> None:
     from . import pulse_hooks
 
     pulse_hooks.unload()
+    try:
+        from .pulse import memory_fence
+
+        memory_fence.uninstall()
+    except Exception:  # noqa: BLE001
+        pass

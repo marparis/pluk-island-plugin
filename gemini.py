@@ -23,7 +23,9 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Optional
 
-DEFAULT_MODEL = "gemini-3.8-live"
+# Gemini 4 Live replaced 3.8 Live (2026-12-02) at the same price; without a thinking level it keeps 3.8's turn lifecycle,
+# so the app's sessions need no change (after Hermes Conduit, MIT).
+DEFAULT_MODEL = "gemini-4-live"
 # Ephemeral tokens are served on v1alpha only; the override covers a later rollout.
 DEFAULT_API_VERSION = "v1alpha"
 API_VERSION_ENV_VAR = "PLUK_GEMINI_LIVE_API_VERSION"

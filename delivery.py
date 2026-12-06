@@ -12,6 +12,7 @@ import atexit
 import logging
 import os
 import queue
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -157,4 +158,17 @@ def stop(timeout: float = 2.0) -> None:
     worker.join(timeout)
 
 
-atexit.register(stop)
+def _stop_at_exit() -> None:
+    """The process ends: whichever copy of this module is loaded now lets its queue go out (see below)."""
+    current = sys.modules.get(__name__)
+    stopper = getattr(current, "stop", None)
+    if callable(stopper):
+        stopper()
+
+
+# Once per process, never once per load: Hermes reloading its plugins imports this module again, and a callback
+# registered by each copy would keep every old copy (its queue, its thread's state) in memory until the process ends
+# (the leak Hermes Conduit fixed in its plugin). The one callback reads the module that is loaded when the process exits.
+if not getattr(sys, "_pluk_notify_exit_registered", False):
+    atexit.register(_stop_at_exit)
+    sys._pluk_notify_exit_registered = True  # type: ignore[attr-defined]

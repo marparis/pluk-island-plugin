@@ -37,6 +37,12 @@ MUTES = "mutes.json"
 CALLS = "calls.json"
 MAX_CALLS = 20
 MAX_MUTES = 500
+MAX_CRON_ACT = 500
+_JOB_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+def _job_ids(value: Any) -> list[str]:
+    return [j for j in value if isinstance(j, str) and _JOB_ID.match(j)][-MAX_CRON_ACT:] if isinstance(value, list) else []
 ANDROID_PACKAGE = "com.pluk.island"
 
 MAX_DEVICES = 8
@@ -342,7 +348,21 @@ class Store:
         value = _read_json(self.folder / SETTINGS)
         value = value if isinstance(value, dict) else {}
         return {"calls": value.get("calls") is True, "last_call_at": float(value.get("last_call_at") or 0),
-                "telegram": telegram_keys(value.get("telegram"))}
+                "telegram": telegram_keys(value.get("telegram")), "cron_act": _job_ids(value.get("cron_act"))}
+
+    def cron_act(self) -> set[str]:
+        """The scheduled jobs delivered to a Bot Chat that the bot acts on (a turn); any other just shows its report
+        there (cron_bot_chat.py, after Hermes Conduit's; MIT)."""
+        return set(self.settings()["cron_act"])
+
+    def set_cron_act(self, job_id: Any, act: bool) -> None:
+        if not isinstance(job_id, str) or not _JOB_ID.match(job_id):
+            raise StoreError("bad_job", "A scheduled job is named by its id.")
+        with _exclusive(self.folder):
+            current = [j for j in self.settings()["cron_act"] if j != job_id]
+            if act:
+                current.append(job_id)
+            _write_json(self.folder / SETTINGS, {**self.settings(), "cron_act": current[-MAX_CRON_ACT:]})
 
     def set_telegram(self, keys: Any) -> dict[str, Any]:
         """Keeps the user's Telegram application keys, so each of their devices gets them without typing or scanning."""

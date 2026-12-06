@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_tools.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_tools.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """What a Pulse turn may call (proactivity.md 7.6; designs/pulse-look-first.md).
 

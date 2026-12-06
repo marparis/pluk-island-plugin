@@ -38,6 +38,7 @@ MAX_CHOICES = 8
 # An FCM data message holds 4096 bytes in all. The sealed body is base64 of
 # the JSON plus a 16-byte tag, beside the envelope's own fields.
 MAX_EVENT_BYTES = 2600
+REPLY_BODY_CHARS = 1000
 
 _PROFILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -82,6 +83,8 @@ def build(
     tool: str = "",
     chat: str = "",
     thread: str = "",
+    place: str = "",
+    root: str = "",
     now: float | None = None,
 ) -> dict[str, Any]:
     event: dict[str, Any] = {"id": identifier, "type": kind, "ts": int(now if now is not None else time.time()),
@@ -100,8 +103,14 @@ def build(
             event["thread"] = thread
     if title:
         event["title"] = shown_clean(title, 120)
+    # Where the chat lives (its scheduled job or project), and the chat it continues after a compression (push_place.py)
+    if place and kind in (REPLY, FAILED):
+        event["place"] = shown_clean(place, 60)
+    if root and root != session_id and routing_id(root) and kind in (REPLY, FAILED, PROGRESS, ENDED):
+        event["root"] = root
     if body:
-        event["body"] = shown_clean(body, 500)
+        # A reply shows up to 1000 characters with its Reply button (Conduit's); anything else stays short
+        event["body"] = shown_clean(body, REPLY_BODY_CHARS if kind == REPLY else 500)
     if command and kind == APPROVAL:
         # Whole or not at all on the lock screen's side: the app shows a cut command as cut and only lets it be denied.
         event["command"] = command[:600]

@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_push.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_push.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """How a Pulse push goes: how much it may interrupt, and whether its words
 stay off the Lock Screen (designs/pulse-where-you-are.md, "Push levels" and

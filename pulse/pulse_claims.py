@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_claims.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_claims.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Hermes's claims, kept to judge (designs/pulse-what-comes-next.md,
 "Hermes's claims, kept to judge").

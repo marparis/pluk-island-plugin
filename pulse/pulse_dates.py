@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_dates.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_dates.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Dates that come back every year (designs/pulse-dates.md).
 
@@ -204,11 +204,12 @@ def people(home: Path) -> list[Yearly]:
     return out
 
 
-def facts(pulse_store: store.PulseStore, profile: Optional[str] = None) -> list[Yearly]:
+def facts(pulse_store: store.PulseStore, profile: Optional[str] = None, without: Sequence[str] = ()) -> list[Yearly]:
     """The yearly dates memory kept (open facts with ``every_year``), of
-    ``profile`` ("" for this one) or every profile's (None)."""
+    ``profile`` ("" for this one) or every profile's (None) but the ones
+    named in ``without``."""
     out = []
-    for item in pulse_store.yearly_facts(profile=profile):
+    for item in pulse_store.yearly_facts(profile=profile, without=without):
         parsed = parse(item["every_year"])
         if parsed is None:
             continue
@@ -218,13 +219,17 @@ def facts(pulse_store: store.PulseStore, profile: Optional[str] = None) -> list[
     return out
 
 
-def yearly(pulse_store: store.PulseStore, home: Path, profile: Optional[str] = None) -> list[Yearly]:
+def yearly(pulse_store: store.PulseStore, home: Path) -> list[Yearly]:
     """Every yearly date Pulse knows: the picked people's birthdays, then
-    the facts. A birthday fact on the same day as a picked person's birthday
-    is that person's, so it counts once."""
+    the facts from the profiles Pulse reads (`report_profiles`: this one
+    only, or every profile but the ones left out). A birthday fact on the
+    same day as a picked person's birthday is that person's, so it counts
+    once."""
     picked = people(home)
     birthdays = {(person.month, person.day) for person in picked}
-    return picked + [fact for fact in facts(pulse_store, profile)
+    every = pulse_store.get("report_profiles") == "all"
+    kept = facts(pulse_store, None if every else "", pulse_store.excluded_profiles() if every else ())
+    return picked + [fact for fact in kept
                      if not (fact.occasion == BIRTHDAY and (fact.month, fact.day) in birthdays)]
 
 
@@ -342,3 +347,63 @@ def refs_round(found: Yearly | Deadline, today: date) -> list[str]:
 
 def local_today(zone: tzinfo, now: float) -> date:
     return datetime.fromtimestamp(now, zone).date()
+
+
+def _offset_moment(value: Any) -> Optional[datetime]:
+    """An ISO moment with a time and an offset ("Z" too); None for a date
+    alone, a floating time with no offset, or anything else."""
+    text = value.strip() if isinstance(value, str) else ""
+    if "T" not in text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def in_zone(value: Any, zone: Optional[tzinfo]) -> Optional[datetime]:
+    """An ISO moment that carries an offset, as the same instant in ``zone``.
+
+    The phone keeps an event's start in the zone the event was made in (a
+    booking site's or an organizer's), not the phone's, so printing it as it
+    is reads hours off from what the calendar shows. None when there is no
+    zone, or the value is a date alone or a floating time with no offset:
+    those mean the same wall clock everywhere, so they are left as they are.
+    """
+    moment = _offset_moment(value) if zone is not None else None
+    return moment.astimezone(zone) if moment is not None else None
+
+
+def event_day(event: dict, zone: Optional[tzinfo]) -> str:
+    """The day ("2026-11-27") a calendar entry starts on in ``zone``: an early
+    hour in Tokyo is the evening before in Paris. An all-day entry is a date,
+    the same day wherever it's read (the phone may keep it as midnight with an
+    offset); so is a floating time, or one read with no zone: as written."""
+    start = event.get("start")
+    moved = None if event.get("all_day") else in_zone(start, zone)
+    return moved.date().isoformat() if moved is not None else str(start or "").strip()[:10]
+
+
+def elsewhere(value: Any, moved: Optional[datetime], event_zone: Any) -> str:
+    """Where an event was made, when its own clock (``value``, as the phone
+    keeps it) differs from ``moved`` (the same instant in the reader's zone),
+    so a converted time never leaves its reader guessing: the event's zone
+    name, else its offset ("UTC+09:00"). Empty when the clocks agree."""
+    original = _offset_moment(value)
+    if original is None or moved is None or original.utcoffset() == moved.utcoffset():
+        return ""
+    name = event_zone.strip() if isinstance(event_zone, str) else ""
+    if name:
+        # A start kept in another offset (UTC, say) whose own zone reads as
+        # the reader's at that moment was set here: nothing to say.
+        try:
+            from zoneinfo import ZoneInfo
+
+            if original.astimezone(ZoneInfo(name)).utcoffset() == moved.utcoffset():
+                return ""
+        except Exception:  # noqa: BLE001 - a zone name this host doesn't know is still named
+            pass
+        return name
+    minutes = round(original.utcoffset().total_seconds() / 60)  # an offset with seconds rounds to its minute
+    return f"UTC{'-' if minutes < 0 else '+'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"

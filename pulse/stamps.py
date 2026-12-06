@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, stamps.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, stamps.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """A file's stamp as a stat sees it, for remembering a read until the file
 changes: the hooks that run for every tool call in every chat ask the same

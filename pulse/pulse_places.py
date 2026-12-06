@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_places.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_places.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Pulse knows where you are (designs/pulse-where-you-are.md).
 
@@ -64,6 +64,7 @@ from datetime import datetime, time as clock, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Collection, Optional, Sequence
 
+from . import pulse_dates
 from . import pulse_delivery as delivery
 from . import pulse_followup as followup
 from . import pulse_hermes as hermes
@@ -371,13 +372,18 @@ def today_related(pulse_store: Any, home: Path, zone: tzinfo, now: float, *, lea
 
 
 def _event_when(event: dict, zone: tzinfo) -> str:
-    """An event's start in ``zone`` ("13:00"), or "" when it can't be read."""
+    """An event's start in ``zone`` ("13:00"), with where it was set when its
+    own clock differs ("13:00, event set in Asia/Tokyo", notifier#1159), or
+    "" when it can't be read."""
+    moved = pulse_dates.in_zone(event.get("start"), zone)
+    if moved is not None:
+        made_in = pulse_dates.elsewhere(event.get("start"), moved, event.get("time_zone"))
+        return moved.strftime("%H:%M") + (f" (event set in {made_in})" if made_in else "")
     text = str(event.get("start") or "").strip()
     try:
-        start = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        return datetime.fromisoformat(text).strftime("%H:%M")  # a floating time: the same clock everywhere
     except ValueError:
         return ""
-    return (start.astimezone(zone) if start.tzinfo else start).strftime("%H:%M")
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -481,7 +487,9 @@ def not_now(pulse_store: Any, home: Path, zone: tzinfo, now: float, kind: str = 
     go now ("" when they may): a quiet day, the night, a part of the day
     "Wrong time" closed for the kind, or an event or a Focus that holds
     calls. Driving doesn't count: getting somewhere ends a drive, and
-    leaving starts one."""
+    leaving starts one. Nor does a part the kind's habits quieted
+    (pulse_learning.quiet_parts): they only move a push to a better time,
+    and a moment can't come later."""
     if quiet.why(pulse_store, zone, now):
         return "quiet"
     if hours.is_night(pulse_store, zone, now):

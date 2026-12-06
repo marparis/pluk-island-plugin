@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_ahead.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_ahead.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """The daily look ahead (designs/pulse-dates.md).
 
@@ -312,7 +312,7 @@ def calendar_section(home: Path, zone: tzinfo, now: float, events: Optional[dict
                     if full:
                         continue  # past the budget: matched by its title only
                     key = f"v{len(events) + 1}" if events is not None and event.get("id") else ""
-                    line = _event_line(event, key)
+                    line = _event_line(event, key, zone)
                     if used + len(line) > CALENDAR_BUDGET:
                         more = full = True
                         continue
@@ -335,7 +335,7 @@ def calendar_section(home: Path, zone: tzinfo, now: float, events: Optional[dict
                     if key:
                         reminders[key] = item
                     lines.append(f"- {key + ' ' if key else ''}{_clip(item.get('title'), 100)} "
-                                 f"(due {_due_words(item['due'])})")
+                                 f"(due {_due_words(item['due'], zone, bool(item.get('due_all_day')))})")
                 anything = anything or bool(lines)
                 parts.append("## Open reminders due in the next two weeks\n" + ("\n".join(lines) or "None.")
                              + ("\n(and more)" if more else ""))
@@ -352,13 +352,17 @@ def _moment(value: Any) -> Optional[datetime]:
         return None
 
 
-def _due_words(value: Any) -> str:
-    """A reminder's due time as the phone gave it, "Thu 15 Oct 09:00", or its
-    day alone for an all-day one."""
+def _due_words(value: Any, zone: Optional[tzinfo] = None, all_day: bool = False) -> str:
+    """A reminder's due time in ``zone``, as event starts are told, "Thu 15
+    Oct 09:00", with where it was set when its own clock differs (", set in
+    UTC+09:00)", notifier#1159); its day alone for an all-day one."""
     text = str(value or "")
-    moment = _moment(text) if "T" in text else None
+    moment = _moment(text) if "T" in text and not all_day else None
     if moment is not None:
-        return f"{moment:%a} {moment.day} {moment:%b} {moment:%H:%M}"
+        moved = pulse_dates.in_zone(text, zone)
+        made_in = pulse_dates.elsewhere(text, moved, None)
+        moment = moved or moment
+        return f"{moment:%a} {moment.day} {moment:%b} {moment:%H:%M}" + (f", set in {made_in}" if made_in else "")
     try:
         day = date.fromisoformat(text[:10])
     except ValueError:
@@ -366,15 +370,23 @@ def _due_words(value: Any) -> str:
     return f"{day:%a} {day.day} {day:%b}"
 
 
-def _event_line(event: dict, key: str = "") -> str:
-    """"- v1 Sat 8 Nov, all day, to Sun 16 Nov: Kyoto (Work calendar)", in the phone's local time."""
+def _event_line(event: dict, key: str = "", zone: Optional[tzinfo] = None) -> str:
+    """"- v1 Sat 8 Nov, all day, to Sun 16 Nov: Kyoto (Work calendar)", in ``zone`` (the
+    phone's local time): an event made in another zone is told in this one and says so."""
     title = _clip(event.get("title"), 100) or "Untitled"
     start, end = _moment(event.get("start")), _moment(event.get("end"))
     key = f"{key} " if key else ""
     if start is None:
         return f"- {key}{title}"
     all_day = bool(event.get("all_day"))
+    made_in = ""
+    moved = None if all_day else pulse_dates.in_zone(event.get("start"), zone)  # an all-day entry is a date
+    if moved is not None:
+        start, end = moved, pulse_dates.in_zone(event.get("end"), zone) or end
+        made_in = pulse_dates.elsewhere(event.get("start"), moved, event.get("time_zone"))
     when = f"{start:%a} {start.day} {start:%b}" + (", all day" if all_day else f" {start:%H:%M}")
+    if made_in:
+        when += f" (event set in {made_in})"
     if end is not None:
         # An all-day entry ends at midnight after its last day, or just before it.
         last = (end - timedelta(seconds=1)).date() if all_day else end.date()
@@ -558,7 +570,7 @@ def run(pulse_store: store.PulseStore, home: Path, llm: candidates.Llm, *, zone:
     if not pulse_store.swap(DAY_KEY, taken, day):
         return  # another run just took it
     coming = pulse_dates.coming(
-        pulse_dates.yearly(pulse_store, Path(home), None if pulse_store.get("report_profiles") == "all" else ""),
+        pulse_dates.yearly(pulse_store, Path(home)),
         today) + pulse_dates.coming(pulse_dates.deadlines(pulse_store), today)
     staged = [entry for entry in coming if entry.stage]
     decided = pulse_store.journaled_refs([entry.ref for entry in staged])

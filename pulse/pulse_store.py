@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_store.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_store.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 # Changed for PLUK Island: its own database, apart from Conduit's.
 """Pulse's own state: its settings, every delivery attempt, the outcome ledger and memory.
@@ -63,6 +63,9 @@ DEFAULTS: dict[str, Any] = {
     # memories and cron jobs (Bot Mode's bots are profiles); "this": only
     # this profile.
     "report_profiles": "all",
+    # Under "all", the other profiles left out by name (issue 3241): Pulse
+    # reads none of their chats, memories or cron jobs.
+    "report_excluded": [],
     # Memory (pulse_memory): on while Pulse is. It reads chats written after
     # ``memory_since`` (set when it first runs), at most every few minutes.
     "memory": True,
@@ -205,7 +208,11 @@ CREATE TABLE IF NOT EXISTS items (
     -- the place's words as said ("Costco", "home"), and whether it's for
     -- arriving there or leaving ("arrive" or "leave"); "" for none.
     place_words TEXT NOT NULL DEFAULT '',
-    place_on TEXT NOT NULL DEFAULT ''
+    place_on TEXT NOT NULL DEFAULT '',
+    -- A commitment to be somewhere at a time (an appointment, a meeting):
+    -- its calendar entry's title, so its suggestion is Add to calendar
+    -- (pulse_proposals.from_memory); "" for none.
+    calendar TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS items_status ON items(status, kind);
 CREATE TABLE IF NOT EXISTS watermarks (
@@ -517,6 +524,9 @@ RESET = "reset"
 # A thumbs down's reason that says only the timing was wrong
 # (pulse_learning.WRONG_TIME): its card keeps no thumb signal.
 WRONG_TIME = "wrong_time"
+# How far back note_ignored looks for pushes left alone: a month, which
+# also bounds what it reads back the first time.
+IGNORED_WINDOW_S = 30 * 86400.0
 # Why an item memory learned after its time had passed is closed (pulse_memory.LATE_S).
 LATE_BY = "expiry: learned after its time had passed"
 # Whether Pulse memory reads the Shortcuts inbox for deadlines (DEFAULTS), and
@@ -567,12 +577,19 @@ _ADDED_COLUMNS = (("cards", "topic", "TEXT NOT NULL DEFAULT ''"), ("cards", "bri
                   ("cards", "back", "TEXT NOT NULL DEFAULT ''"), ("cards", "back_acted_at", "REAL"),
                   ("moments", "reach", "TEXT NOT NULL DEFAULT ''"),
                   ("attempts", "text_sha", "TEXT NOT NULL DEFAULT ''"),
+                  ("items", "calendar", "TEXT NOT NULL DEFAULT ''"),
                   ("cards", "look", "TEXT NOT NULL DEFAULT ''"), ("cards", "subject", "TEXT NOT NULL DEFAULT ''"),
                   ("cards", "updated_at", "REAL"), ("candidates", "pick", "TEXT NOT NULL DEFAULT ''"),
                   ("candidates", "subject", "TEXT NOT NULL DEFAULT ''"), ("followups", "pick", "TEXT NOT NULL DEFAULT ''"),
                   # The chat Do it used for a card from no chat, when the app named one
                   # (a bot's Bot Chat, in the bot's profile): the act check reads it.
-                  ("card_acts", "chat_profile", "TEXT"), ("card_acts", "chat_id", "TEXT NOT NULL DEFAULT ''"))
+                  ("card_acts", "chat_profile", "TEXT"), ("card_acts", "chat_id", "TEXT NOT NULL DEFAULT ''"),
+                  # Do it opened a new chat in place of the card's own (issue 3827): the act
+                  # check finds it by its subject and reads the card's chat with the others.
+                  ("card_acts", "new_chat", "INTEGER NOT NULL DEFAULT 0"),
+                  # Something the user asked Pulse to bring up (pulse_asks): where they
+                  # asked, "chat" or "screen"; "" for what memory found.
+                  ("items", "asked", "TEXT NOT NULL DEFAULT ''"))
 # What report cards said for Why? before a candidate's reason did (an item's card,
 # never shown; a whole report's card), and the setting that says a store has
 # cleared them.
@@ -747,6 +764,12 @@ class PulseStore:
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
                 (key, json.dumps(value)),
             )
+
+    def excluded_profiles(self) -> list[str]:
+        """The other profiles `report_excluded` leaves out, by name (as
+        pulse_report.profile_homes names them)."""
+        kept = self.get("report_excluded")
+        return [name for name in kept if isinstance(name, str) and name] if isinstance(kept, list) else []
 
     def swap(self, key: str, old: Any, new: Any) -> bool:
         """Sets ``key`` to ``new`` only if it still holds ``old`` (another
@@ -995,6 +1018,26 @@ class PulseStore:
             rows = conn.execute("SELECT * FROM attempts WHERE looked != '' ORDER BY created_at DESC LIMIT ?",
                                 (limit,)).fetchall()
         return [dict(row) for row in rows]
+
+    def failing_streak(self, limit: int = 100) -> list[dict]:
+        """The attempts that finished since the last one Hermes delivered
+        finished, newest first, at most ``limit`` (``pulse.turn_trouble``):
+        every one of them failed, was refused or was never admitted. Counted
+        from when each finished, so a report that sat queued and was
+        delivered after them still clears them."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT MAX(updated_at) AS at FROM attempts WHERE state=?", (DELIVERED,)).fetchone()
+            after = row["at"] if row and row["at"] is not None else -math.inf
+            rows = conn.execute(
+                f"SELECT * FROM attempts WHERE updated_at>? AND state IN ({','.join('?' * len(FINAL))}) "
+                "ORDER BY updated_at DESC LIMIT ?", (after, *FINAL, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def last_delivered_at(self) -> Optional[float]:
+        """When the newest attempt Hermes delivered, of any kind, was delivered."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT MAX(updated_at) AS at FROM attempts WHERE state=?", (DELIVERED,)).fetchone()
+        return row["at"] if row and row["at"] is not None else None
 
     def last_attempt_at(self, kind: str) -> Optional[float]:
         with self._connect() as conn:
@@ -1290,10 +1333,13 @@ class PulseStore:
                 "ORDER BY closed_at DESC, id DESC LIMIT ?",
                 (since, *skip_kinds, skip_closer, skip_closer, len(skip_closer) + 2, f"{skip_closer} (", limit))]
 
-    def yearly_facts(self, *, profile: Optional[str] = None) -> list[dict]:
+    def yearly_facts(self, *, profile: Optional[str] = None, without: Sequence[str] = ()) -> list[dict]:
         """Open facts about a date that comes back every year (pulse_dates),
-        of ``profile``, or every profile's when None; oldest first."""
+        of ``profile``, or every profile's when None, but for the ones named
+        in ``without``; oldest first."""
         where, params = ("AND profile=? ", [profile]) if profile is not None else ("", [])
+        if without:
+            where, params = where + f"AND profile NOT IN ({','.join('?' * len(without))}) ", params + list(without)
         with self._connect() as conn:
             return [dict(row) for row in conn.execute(
                 f"SELECT * FROM items WHERE status='open' AND superseded_at IS NULL AND kind='fact' "
@@ -1412,6 +1458,27 @@ class PulseStore:
 
     # Follow-ups -------------------------------------------------------------
 
+    def add_asked_item(self, item: dict[str, Any], *, next_check_at: float, now: float) -> int:
+        """Something the user asked Pulse to bring up (pulse_asks): an open
+        commitment, said outright, with its check at ``next_check_at``, in
+        one transaction so no schedule run sees it without one. Its id."""
+        row = {"every_year": "", "occasion": "", "from_inbox": "", "sender": "", "place_words": "", "place_on": "",
+               "calendar": "", "explicit": 1, "recorded_at": now, "valid_from": item["mentioned_at"], **item}
+        columns = ITEM_COLUMNS + ("asked",)
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                item_id = int(conn.execute(
+                    f"INSERT INTO items({', '.join(columns)}) VALUES({','.join('?' * len(columns))})",
+                    tuple(row[column] for column in columns)).lastrowid)
+                conn.execute("INSERT INTO followups(item_id, next_check_at, decision, created_at, updated_at) "
+                             "VALUES(?,?,'',?,?)", (item_id, next_check_at, now, now))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return item_id
+
     def add_followup(self, item_id: int, *, next_check_at: float, now: float, decision: str = "") -> None:
         """A check schedule for an item that has none yet."""
         with _lock, self._connect() as conn:
@@ -1444,10 +1511,12 @@ class PulseStore:
                                  "WHERE item_id=?", (now, row["item_id"]))
 
     def sooner_followups(self, factor: float, now: float) -> None:
-        """Brings every waiting check closer by ``factor`` (never before now)."""
+        """Brings every waiting check closer by ``factor`` (never before now).
+        One the user asked Pulse to bring up (pulse_asks) keeps its time."""
         with _lock, self._connect() as conn:
             conn.execute("UPDATE followups SET next_check_at = ? + (next_check_at - ?) * ?, updated_at=? "
-                         "WHERE next_check_at > ? AND decision IN ('', 'wait', 'check failed')",
+                         "WHERE next_check_at > ? AND decision IN ('', 'wait', 'check failed') "
+                         "AND item_id NOT IN (SELECT id FROM items WHERE asked != '')",
                          (now, now, factor, now, now))
 
     def followup(self, item_id: int) -> Optional[dict]:
@@ -1877,23 +1946,42 @@ class PulseStore:
                                 f"WHERE card_id IN ({','.join('?' * len(ids))})", tuple(ids)).fetchall()
         return {int(row["card_id"]): {"done_at": float(row["done_at"]), "done_by": row["done_by"]} for row in rows}
 
+    def acted_at(self, ids: list[int]) -> dict[int, float]:
+        """When Do it was last tapped on each of these cards, for the ones
+        whose Do it is still being followed (notifier issue 1234: the card
+        stays up, in progress). One whose checks ended (done, not done,
+        given up, or its item closed) isn't in progress any more: a done
+        mark or a come-back says what happened, and otherwise the card shows
+        as before. Nor is one put away, or one back from a rest since the
+        tap: it came back as new."""
+        if not ids:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute("SELECT a.card_id, a.acted_at FROM card_acts a JOIN cards c ON c.id = a.card_id "
+                                "WHERE a.check_at IS NOT NULL AND c.dismissed_at IS NULL AND a.acted_at >= c.created_at "
+                                f"AND a.card_id IN ({','.join('?' * len(ids))})", tuple(ids)).fetchall()
+        return {int(row["card_id"]): float(row["acted_at"]) for row in rows}
+
     def act_on_card(self, card_id: int, *, now: float, check_at: float,
-                    chat: Optional[tuple[str, str]] = None) -> None:
+                    chat: Optional[tuple[str, str]] = None, new_chat: bool = False) -> None:
         """Do it on a card: a check of its chat at ``check_at`` (a second Do it
         starts over), and its signal, opened (one that got further keeps
         how far it got). ``chat``: (profile, chat id) of the chat Do it used
-        for a card from no chat, when the app named one; a second Do it
-        without one goes back to the search by subject."""
+        in place of the card's own, when the app named one; ``new_chat``: Do
+        it opened a new chat in place of the card's own chat, found by its
+        subject. A second Do it without them goes back to the card's chat,
+        or the search by subject."""
         with _lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 profile, chat_id = chat if chat else (None, "")
-                conn.execute("INSERT INTO card_acts(card_id, acted_at, check_at, chat_profile, chat_id) "
-                             "VALUES(?,?,?,?,?) "
+                conn.execute("INSERT INTO card_acts(card_id, acted_at, check_at, chat_profile, chat_id, new_chat) "
+                             "VALUES(?,?,?,?,?,?) "
                              "ON CONFLICT(card_id) DO UPDATE SET acted_at=excluded.acted_at, "
                              "check_at=excluded.check_at, checks=0, outcome='', why='', "
-                             "chat_profile=excluded.chat_profile, chat_id=excluded.chat_id",
-                             (card_id, now, check_at, profile, chat_id))
+                             "chat_profile=excluded.chat_profile, chat_id=excluded.chat_id, "
+                             "new_chat=excluded.new_chat",
+                             (card_id, now, check_at, profile, chat_id, int(bool(new_chat and not chat))))
                 _put_signal(conn, card_id, prefs.ACT, at=now, useful=1.0, weight=prefs.ACT_OPENED)
                 conn.execute("COMMIT")
             except BaseException:
@@ -1905,6 +1993,34 @@ class PulseStore:
             rows = conn.execute("SELECT * FROM card_acts WHERE check_at IS NOT NULL AND check_at <= ? "
                                 "ORDER BY check_at", (now,)).fetchall()
         return [dict(row) for row in rows]
+
+    def routes_that_worked(self, kinds: Sequence[str], since: float) -> dict[str, dict]:
+        """For each of these card kinds (pulse_learning.lesson_kind: a report
+        item's topic, "other" for none, else the card's own kind, such as
+        "followup"), the Do it that last got one done since ``since`` (its
+        check read it done): {"card_id", "chat_profile", "chat_id" (the Bot
+        Chat the app named, "" for none), "new_chat", "own_profile",
+        "own_chat" (the card's own chat)}. Pulse offers that route first next
+        time: the user's way of getting that kind of thing done (the Stanford
+        proactive agents lecture, Eric 2026-12-04)."""
+        kinds = sorted({kind for kind in kinds if kind})
+        if not kinds:
+            return {}
+        kind_of = f"CASE WHEN c.kind = '{NOTICED}' THEN COALESCE(NULLIF(c.topic, ''), 'other') ELSE c.kind END"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {kind_of} AS lesson, a.card_id, a.chat_profile, a.chat_id, a.new_chat, "
+                "c.profile AS own_profile, c.chat_id AS own_chat "
+                "FROM card_acts a JOIN cards c ON c.id = a.card_id "
+                f"WHERE a.outcome='done' AND a.acted_at >= ? AND {kind_of} IN ({','.join('?' * len(kinds))}) "
+                "ORDER BY a.acted_at DESC, a.card_id DESC", (since, *kinds)).fetchall()
+        out: dict[str, dict] = {}
+        for row in rows:
+            if row["lesson"] not in out:
+                out[row["lesson"]] = {"card_id": int(row["card_id"]), "chat_profile": row["chat_profile"] or "",
+                                      "chat_id": row["chat_id"] or "", "new_chat": bool(row["new_chat"]),
+                                      "own_profile": row["own_profile"] or "", "own_chat": row["own_chat"] or ""}
+        return out
 
     def act(self, card_id: int) -> Optional[dict]:
         with self._connect() as conn:
@@ -2479,6 +2595,30 @@ class PulseStore:
         _learned[str(self.path)] = ((totals, resets), now, fitted)
         return fitted
 
+    def note_ignored(self, now: float) -> int:
+        """Keeps an IGNORED signal (pulse_prefs) for each card pushed from
+        IGNORED_WINDOW_S to IGNORED_S ago that the user gave no thumb (nor
+        Wrong time), Do it or Not now, and Pulse didn't find done elsewhere:
+        the push was a false alarm unless a Done says otherwise, which
+        pulse_prefs weighs (a Done while clearing the screen doesn't). Dated
+        when it became ignored. How many it kept."""
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT c.id, c.created_at FROM cards c WHERE c.kind IN ('followup', ?) AND c.level='push' "
+                "AND c.created_at <= ? AND c.created_at >= ? AND COALESCE(c.rating, '')='' "
+                "AND c.dismissed_at IS NULL AND c.rest_until IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM signals s WHERE s.card_id=c.id AND s.what IN (?, ?, ?)) "
+                "AND NOT EXISTS (SELECT 1 FROM card_acts a WHERE a.card_id=c.id) "
+                "AND NOT EXISTS (SELECT 1 FROM card_done d WHERE d.card_id=c.id AND d.done_by != ?)",
+                (NOTICED, now - prefs.IGNORED_S, now - IGNORED_WINDOW_S,
+                 prefs.THUMB, prefs.ACT, prefs.IGNORED, USER)).fetchall()
+            for row in rows:
+                _put_signal(conn, row["id"], prefs.IGNORED, at=float(row["created_at"]) + prefs.IGNORED_S,
+                            useful=0.0, weight=prefs.IGNORED_WEIGHT)
+            conn.execute("COMMIT")
+        return len(rows)
+
     def prune_signals(self, before: float) -> int:
         with _lock, self._connect() as conn:
             return conn.execute("DELETE FROM signals WHERE at < ?", (before,)).rowcount
@@ -2709,7 +2849,7 @@ def _insert_candidates(conn: sqlite3.Connection, run_id: str, rows: Sequence[dic
 
 ITEM_COLUMNS = ("profile", "chat_id", "message_id", "kind", "text", "evidence", "explicit", "due", "due_at",
                 "mentioned_at", "recorded_at", "valid_from", "every_year", "occasion", "from_inbox", "sender",
-                "place_words", "place_on")
+                "place_words", "place_on", "calendar")
 
 
 def _keep(conn: sqlite3.Connection, profile: str, chat_id: str, items: Sequence[dict[str, Any]],
@@ -2723,7 +2863,7 @@ def _keep(conn: sqlite3.Connection, profile: str, chat_id: str, items: Sequence[
     now, ids = time.time(), []
     for item in items:
         item = {"every_year": "", "occasion": "", "from_inbox": "", "sender": "", "place_words": "", "place_on": "",
-                **item}
+                "calendar": "", **item}
         if item.get("same_as"):
             # A repeat of an item replaced since it was shown repeats its successor;
             # one of an item closed since is already on record.
@@ -2744,13 +2884,14 @@ def _keep(conn: sqlite3.Connection, profile: str, chat_id: str, items: Sequence[
                     f"every_year=CASE WHEN ?!='' THEN ? ELSE every_year END, "
                     f"occasion=CASE WHEN ?!='' THEN ? ELSE occasion END, "
                     f"place_on=CASE WHEN ?!='' THEN ? ELSE place_on END, "
-                    f"place_words=CASE WHEN ?!='' THEN ? ELSE place_words END "
+                    f"place_words=CASE WHEN ?!='' THEN ? ELSE place_words END, "
+                    f"calendar=CASE WHEN ?!='' THEN ? ELSE calendar END "
                     f"WHERE id=? AND {live}",
                     (item["mentioned_at"], item["every_year"], item["due_at"], item["due_at"], item["due"],
                      item["every_year"], item["due_at"], item["due_at"], item["due_at"],
                      item["every_year"], item["every_year"], item["every_year"], item["occasion"],
                      item["place_words"], item["place_on"], item["place_words"], item["place_words"],
-                     target)).rowcount:
+                     item["calendar"], item["calendar"], target)).rowcount:
                 continue
         row = {**item, "profile": profile, "chat_id": chat_id, "recorded_at": now, "valid_from": item["mentioned_at"]}
         new_id = conn.execute(

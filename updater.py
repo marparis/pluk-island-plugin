@@ -43,8 +43,8 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 NAME = "pluk_notify"
-MAX_ARCHIVE = 2 * 1024 * 1024
-MAX_UNPACKED = 4 * 1024 * 1024
+MAX_ARCHIVE = 4 * 1024 * 1024
+MAX_UNPACKED = 8 * 1024 * 1024
 MAX_FILES = 200
 NEEDED = ("plugin.yaml", "__init__.py", "hooks.py", "store.py", "updater.py", "dashboard/plugin_api.py", "dashboard/manifest.json")
 # No turn for this long in a process before it may restart.

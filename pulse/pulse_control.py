@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_control.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_control.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Pulse as data, for Conduit's Settings > Pulse page and the CLI alike:
 its state, the settings a tester changes, and the backfill's steps. Nothing
@@ -15,6 +15,7 @@ from typing import Any, Optional
 from . import pulse, pulse_candidates, pulse_delivery, pulse_followup, pulse_hermes, pulse_learning, pulse_memory
 from . import pulse_ahead, pulse_claims, pulse_hours, pulse_places, pulse_proposals, pulse_push, pulse_quiet, pulse_spots
 from . import pulse_host as host
+from . import pulse_prefs
 from . import pulse_report
 from . import pulse_picks
 
@@ -34,7 +35,8 @@ class Refused(Exception):
     - ``no_home_chat``: Pulse has no home chat (``problem``).
     - ``unreadable``: Hermes's chats couldn't be read (``error``).
     - ``not_running`` / ``nothing_to_cancel``: no backfill to stop or cancel.
-    - ``changed``: the backfill changed meanwhile; try again.
+    - ``changed``: the backfill, or the list of profiles a setting picks
+      one from, changed meanwhile; try again.
     - ``invalid``: a setting's value isn't one Pulse takes (``field``).
     - A suggestion's (pulse_proposals.ProposalError): ``already_added``,
       ``dismissed``, ``expired``, ``not_found``, ``not_added``,
@@ -74,8 +76,9 @@ def _backfills(pulse_store: Any) -> tuple[Any, Optional[dict], Optional[dict]]:
 
 def backfill_state(pulse_store: Any) -> dict[str, Any]:
     """{"state": none|reading|paused|done|cancelled, "from", "to", "days",
-    "narrow", "unreadable"}; "narrow" when a finished one read this profile
-    only and memory now reads every profile."""
+    "narrow", "unreadable"}; "narrow" when a finished one didn't read a
+    profile memory reads now: it read this profile only, or left that one
+    out."""
     _, backfill, _ = _backfills(pulse_store)
     if backfill is None:
         return {"state": "none"}
@@ -104,7 +107,8 @@ def backfill_cancel(pulse_store: Any) -> None:
         raise Refused("nothing_to_cancel")
     if not pulse_store.swap("memory_backfill", backfill, {"from": backfill["to"], "to": backfill["to"],
                                                          "active": False, "done": True, "cancelled": True,
-                                                         "scope": pulse_memory.scope(pulse_store, backfill)}):
+                                                         "scope": pulse_memory.scope(pulse_store, backfill),
+                                                         "left_out": pulse_memory.leaves_out(pulse_store, backfill)}):
         raise Refused("changed")
     pulse_store.clear_backfill_marks()
     pulse_store.set("memory_backfill_unreadable", [])
@@ -169,7 +173,9 @@ def backfill_start(pulse_store: Any, home: Path, days: Optional[int] = None,
     if not pulse_store.swap("memory_backfill", stored, {"from": window[0], "to": window[1], "days": days,
                                                        "active": True, "done": False, "started_at": now,
                                                        "scope": pulse_memory.scope(pulse_store,
-                                                                                   backfill if resuming else None)}):
+                                                                                   backfill if resuming else None),
+                                                       "left_out": pulse_memory.leaves_out(
+                                                           pulse_store, backfill if resuming else None)}):
         raise Refused("changed")
     if not resuming:  # older windows' marks count as none; drop them
         pulse_store.clear_backfill_marks(keep_window=window[0])
@@ -179,7 +185,13 @@ def backfill_start(pulse_store: Any, home: Path, days: Optional[int] = None,
     return {"from": window[0], "to": window[1], "days": days, "resumed": resuming}
 
 
-SETTINGS = ("enabled", "memory", "followups", "daily_report", "report_profiles", "report_times", "time_zone",
+# The most profiles left out by name, and a name's length (pulse_report.profile_homes clips them to it).
+EXCLUDED_LIMIT = 64
+PROFILE_NAME_LIMIT = 40
+
+SETTINGS = ("enabled", "memory", "followups", "daily_report", "report_profiles", "excluded_profiles",
+            "exclude_profile", "include_profile", "report_times",
+            "time_zone",
             "brief_time", "model", "nudge", "memory_daily_tokens", "followup_daily_tokens", "note",
             "quiet_days", "quiet_until", "night", "look_ahead", "inbox_deadlines", "look_first", "where",
             "private_pushes", "spots")
@@ -189,6 +201,12 @@ MAX_DAILY_TOKENS = 5_000_000
 # How long the user's note to Pulse may be: a few paragraphs, and a bounded
 # share of every prompt it goes into.
 NOTE_LIMIT = 1_500
+
+
+def _toggled(excluded: list[str], field: str, name: str) -> list[str]:
+    """``excluded`` with ``name`` left out ("exclude_profile") or read again."""
+    kept = [each for each in excluded if each != name]
+    return kept + [name] if field == "exclude_profile" else kept
 
 
 def _encodes(text: str) -> bool:
@@ -209,7 +227,14 @@ def update(pulse_store: Any, body: Any, home: Any = None) -> None:
     (Pulse reads where the user is, pulse_places), "private_pushes" (Hide
     private reminders on the Lock Screen, pulse_push) and "spots" (the
     phone watches shops for what waits for one, pulse_spots); "all" or "this"
-    for "report_profiles"; a list of "HH:MM" for "report_times"; an IANA
+    for "report_profiles"; a list of at most EXCLUDED_LIMIT profile names
+    for "excluded_profiles", the other profiles "all" leaves out (the whole
+    list; a name kept for a profile that isn't there now stays, when
+    ``home`` can tell); one profile name for "exclude_profile" or
+    "include_profile", which leaves it out or reads it again and keeps the
+    rest of the stored list as it is, so a pick from a page read before
+    another device changed the list drops nothing (hermes-conduit issue
+    3269); a list of "HH:MM" for "report_times"; an IANA
     name, or "" for the phone's, for "time_zone"; {"provider", "model"} for
     "model" (the model Pulse's turns run on), or null for the chat's own;
     "gentle", "balanced" or "eager" for "nudge"; a whole number of tokens,
@@ -238,6 +263,30 @@ def update(pulse_store: Any, body: Any, home: Any = None) -> None:
         if body["report_profiles"] not in ("all", "this"):
             raise Refused("invalid", field="report_profiles")
         changes["report_profiles"] = body["report_profiles"]
+    if "excluded_profiles" in body:
+        names = body["excluded_profiles"]
+        if not isinstance(names, list) or len(names) > EXCLUDED_LIMIT or not all(
+                isinstance(name, str) and name and len(name) <= PROFILE_NAME_LIMIT and _encodes(name)
+                for name in names):
+            raise Refused("invalid", field="excluded_profiles")
+        # The app sends the profiles it listed. A name left out earlier whose
+        # profile isn't there now (a folder moved away, a disk not mounted)
+        # stays left out for when it's back.
+        there = {name for name, _ in pulse.report.profile_homes(Path(home))} if home is not None else None
+        gone = [name for name in pulse_store.excluded_profiles() if there is not None and name not in there]
+        kept = list(dict.fromkeys(names + gone))
+        if len(kept) > EXCLUDED_LIMIT:  # never a kept name dropped quietly
+            raise Refused("invalid", field="excluded_profiles")
+        changes["report_excluded"] = kept
+    toggle: tuple[str, str] | None = None  # (field, name): one name in or out
+    for field in ("exclude_profile", "include_profile"):
+        if field not in body:
+            continue
+        name = body[field]
+        if "excluded_profiles" in body or toggle is not None or not (
+                isinstance(name, str) and name and len(name) <= PROFILE_NAME_LIMIT and _encodes(name)):
+            raise Refused("invalid", field=field)
+        toggle = (field, name)
     if "report_times" in body:
         times = body["report_times"]
         parsed = pulse.report.parse_times(",".join(times)) if isinstance(times, list) and 0 < len(times) <= 12 \
@@ -294,6 +343,20 @@ def update(pulse_store: Any, body: Any, home: Any = None) -> None:
         if night is None:
             raise Refused("invalid", field="night")
         changes[pulse_hours.SETTING] = night
+    if toggle is not None:
+        # Changed against the list as it is when written, so two devices
+        # picking at once both keep their pick. First, so a refusal here
+        # leaves the request's other settings unwritten too.
+        for _ in range(8):
+            raw = pulse_store.get("report_excluded")
+            value = _toggled(pulse_store.excluded_profiles(), *toggle)
+            if len(value) > EXCLUDED_LIMIT:
+                raise Refused("invalid", field=toggle[0])
+            if pulse_store.swap("report_excluded", raw, value):
+                break
+        else:
+            # Lost to other writers every time: the pick is never dropped without a word.
+            raise Refused("changed")
     for key, value in changes.items():
         pulse_store.set(key, value)
     if changes.get("inbox_deadlines") is False:
@@ -375,12 +438,27 @@ def items(pulse_store: Any, kind: str = "", home: Any = None) -> list[dict[str, 
              "explicit": bool(item["explicit"]), "due": item["due"], "due_at": item["due_at"],
              "mentioned_at": item["mentioned_at"], "profile": item["profile"], "chat_id": item["chat_id"],
              "every_year": item["every_year"], "occasion": item["occasion"],
-             "from_inbox": bool(item["from_inbox"]), "sender": item["sender"],
+             "from_inbox": bool(item["from_inbox"]), "sender": item["sender"], "asked": item.get("asked") or "",
              "logged_at": item["valid_from"] if item["from_inbox"] else None,
              "place": {"words": item["place_words"], "on": item["place_on"] or "arrive",
                        "saved": pulse_places.place_for(item["place_words"], saved)}
              if pulse_followup.waits_for_place(item) else None}
             for item in found]
+
+
+def ask(pulse_store: Any, home: Any, what: Any, when: Any = None, at: Any = None) -> dict[str, Any]:
+    """Something the user asks Pulse to bring up later, from the Pulse
+    screen (pulse_asks.add): {"id", "text", "due", "due_at", "at"}. ``when``
+    is in Pulse's zone; ``at`` (epoch seconds) is a moment, over ``when``; Refused ``invalid`` (``field``), ``past``,
+    ``too_far``, ``pulse_off`` or ``reminders_off``."""
+    from . import pulse_asks
+
+    try:
+        item = pulse_asks.add(pulse_store, Path(home), what=what, when=when if at is None else at,
+                              source=pulse_asks.SCREEN)
+    except pulse_asks.Refused as refused:
+        raise Refused(refused.code, **refused.data) from None
+    return {key: item[key] for key in ("id", "text", "due", "due_at", "at")}
 
 
 def followups(pulse_store: Any, limit: int = ITEMS) -> list[dict[str, Any]]:
@@ -396,6 +474,75 @@ def followups(pulse_store: Any, limit: int = ITEMS) -> list[dict[str, Any]]:
     return out
 
 
+def _card_events(home: Path, cards: list[dict]) -> dict[str, dict]:
+    """The phone's calendar entries the cards are about, by id, for their
+    Join links; {} when the phone shares no calendar."""
+    ids = [event_id for event_id in (pulse_picks.calendar_event_id(card.get("subject")) for card in cards) if event_id]
+    if not ids:
+        return {}
+    try:
+        from .phone_store import store_for as phone_store_for
+        phone = phone_store_for(home)[0]
+        if not phone.exists():
+            return {}
+        with phone.reader("events") as opened:
+            if opened is None:
+                return {}
+            db, device = opened
+            return phone.events_by_id(db, device["id"], ids)
+    except Exception:  # noqa: BLE001 — the screen goes without Join
+        return {}
+
+
+def _do_it_elsewhere(home: Optional[Path], cards: list[dict], chat: Any, workers: dict,
+                     now: float) -> dict[tuple[str, str], str]:
+    """The cards' chats Do it goes past by default (pulse_followup.do_it_elsewhere),
+    never Pulse's own chat (in the main profile) or a Kanban task's worker."""
+    if home is None:
+        return {}
+    skip = list(workers) + ([("", chat.chat_id)] if chat else [])
+    return pulse_followup.do_it_elsewhere(Path(home), cards, now=now, skip=skip)
+
+
+def _do_it_route(like: dict, chat: Any, workers: dict) -> dict[str, str]:
+    """Where a Do it that got its card done went (pulse_store.routes_that_worked),
+    as the feed's "do_it_like": a Bot Chat the app named ("bot", with its
+    profile), a new chat ("new": one opened in place of the card's chat, or
+    for a card from no chat, Pulse's own or a Kanban worker's), or the
+    card's own chat ("own")."""
+    if like["chat_id"]:
+        return {"route": "bot", "profile": like["chat_profile"]}
+    own = (like["own_profile"], like["own_chat"])
+    no_chat = not own[1] or (chat is not None and own == ("", chat.chat_id)) or own in workers
+    return {"route": "new" if like["new_chat"] or no_chat else "own", "profile": ""}
+
+
+def _do_it_likes(pulse_store: Any, home: Optional[Path], cards: list[dict], chat: Any, workers: dict,
+                 now: float) -> dict[int, dict[str, str]]:
+    """The cards' "do_it_like", by card id: where Do it went the last time
+    it got a card of the same kind (pulse_learning.lesson_kind) done, within
+    DO_IT_LIKE_S; a card's own Do it is no lesson for itself."""
+    worked = pulse_store.routes_that_worked([pulse_learning.lesson_kind(card) for card in cards], now - DO_IT_LIKE_S)
+    if not worked:
+        return {}
+    # A worked card can be older than the cards shown: its chat may be a worker's too.
+    more = [{"profile": like["own_profile"], "chat_id": like["own_chat"]} for like in worked.values()
+            if like["own_chat"] and (like["own_profile"], like["own_chat"]) not in workers]
+    if home is not None and more:
+        workers = {**workers, **pulse_followup.worker_tasks(Path(home), more)}
+    out: dict[int, dict[str, str]] = {}
+    for card in cards:
+        like = worked.get(pulse_learning.lesson_kind(card))
+        if like is not None and like["card_id"] != card["id"]:
+            out[card["id"]] = _do_it_route(like, chat, workers)
+    return out
+
+
+# How far back Do it's last route that got a card of a kind done is offered
+# first for that kind ("do_it_like").
+DO_IT_LIKE_S = 60 * 86400.0
+
+
 def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learning.CARDS,
          proposals: bool = False, looks: bool = False) -> dict[str, Any]:
     """The Pulse screen: what Pulse brought the user, newest first, how many
@@ -404,7 +551,15 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
     the app shows suggestion cards (pulse_proposals), each with its
     "proposal"; an app that doesn't ask gets none, nor counts them. A card
     from a Kanban task's worker has "kanban_task", the task's id ("" when
-    unknown): the app shows the task, and Do it starts a new chat.
+    unknown): the app shows the task, and Do it starts a new chat. A card
+    whose chat Do it goes past by default has "do_it_elsewhere" ("gateway"
+    for a messaging platform's chat, "idle" for one quiet for three days):
+    the app opens a new chat, or Settings > Pulse's Bot Chat, in its place,
+    and a long press can still pick the card's own chat (issue 3827).
+    A card of a kind Do it got done lately has "do_it_like": {"route":
+    "bot", "new" or "own", "profile": the bot's profile for "bot"}, where
+    Do it went the last time it got one done (pulse_store.routes_that_worked,
+    within DO_IT_LIKE_S), for the app to offer first.
     ``looks``: the app draws each card from its pick (pulse_picks): every
     card gets "look" (shape, facts, actions, line and detail; "plain" for
     one from before picks), "card_ref" (its permanent "pc_<id>") and
@@ -415,22 +570,38 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
     without = () if proposals else (pulse_proposals.PROPOSAL,)
     cards = pulse_store.cards(limit, without=without)
     marks = pulse_store.done_marks([card["id"] for card in cards])
+    acts = pulse_store.acted_at([card["id"] for card in cards])
     now = time.time()
     zone = pulse.report_zone(pulse_store, Path(home) if home is not None else Path("."), now)
     # A card from a Kanban task's worker names the task (pulse_followup.worker_tasks).
     workers = pulse_followup.worker_tasks(Path(home), cards) if home is not None else {}
+    events = _card_events(Path(home), cards) if looks and home is not None else {}
+    # A card whose chat is a messaging platform's or has gone quiet: Do it
+    # opens a new chat by default (issue 3827), the chat itself one pick away.
+    elsewhere = _do_it_elsewhere(home, cards, chat, workers, now)
+    # Where Do it last got a card of the same kind done: the app offers it first.
+    likes = _do_it_likes(pulse_store, home, cards, chat, workers, now)
     entries = []
     for card in cards:
-        entry = pulse_learning.card_entry(card, marks.get(card["id"]))
+        entry = pulse_learning.card_entry(card, marks.get(card["id"]), acts.get(card["id"]))
         entry["news"] = pulse_learning.shown_news(pulse_store, card)  # a week-old ask names what it's about
         task = workers.get((card.get("profile") or "", card.get("chat_id") or ""))
         if task is not None:
             entry["kanban_task"] = task
+        reason = elsewhere.get((card.get("profile") or "", card.get("chat_id") or ""))
+        if reason:
+            entry["do_it_elsewhere"] = reason
+        if card["id"] in likes:
+            entry["do_it_like"] = likes[card["id"]]
         proposal = pulse_store.proposal(card.get("proposal")) if card["kind"] == pulse_proposals.PROPOSAL else None
         if proposal is not None:
             entry["proposal"] = pulse_proposals.entry(proposal, Path(home) if home is not None else Path("."), now)
         if looks:
-            entry.update(look=pulse_picks.look(card), card_ref=pulse_picks.card_id_text(card["id"]),
+            shown = pulse_picks.look(card)
+            event_id = pulse_picks.calendar_event_id(card.get("subject"))
+            if event_id:
+                shown = pulse_picks.calendar_look(shown, events.get(event_id))
+            entry.update(look=shown, card_ref=pulse_picks.card_id_text(card["id"]),
                          subject=card.get("subject") or "", updated_at=card.get("updated_at"))
         entries.append(entry)
     return {"cards": entries,
@@ -442,6 +613,9 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
             # The screen says when Pulse is quiet (pulse_quiet) and until when.
             "quiet_now": pulse_quiet.why(pulse_store, zone, now),
             "quiet_ends_at": pulse_quiet.ends_at(pulse_store, zone, now),
+            # Its turns failing in a row (pulse.turn_trouble), for a banner
+            # on the Pulse screen: the line, or "" while they get through.
+            "trouble": ((pulse.turn_trouble(pulse_store, zone) or {}).get("line", "") if on else ""),
             # The night (pulse_hours): Not now's "later today" ends when it starts,
             # and at night it's just before the morning brief.
             "night": pulse_hours.night_text(pulse_store),
@@ -544,13 +718,16 @@ def dismiss(pulse_store: Any, card_id: Any, dismissed: Any = True, now: Optional
     return _learning(lambda: pulse_learning.dismiss(pulse_store, card_id, dismissed, now=now, rest_until=rest_until))
 
 
-def acted(pulse_store: Any, card_id: Any, now: Optional[float] = None, chat: Any = None) -> bool:
+def acted(pulse_store: Any, card_id: Any, now: Optional[float] = None, chat: Any = None,
+          new_chat: Any = False) -> bool:
     """Do it on a follow-up or report item card: Pulse reads the chat Do it
     opened once it has answered and marks the card done if it got done;
     whether a check was booked. ``chat``: {"profile", "id"} of the chat Do
-    it used for a card from no chat (a bot's Bot Chat), when the app names one."""
+    it used when it isn't the card's own (a bot's Bot Chat), when the app
+    names one. ``new_chat``: true when Do it opened a new chat in place of
+    the card's own chat (issue 3827), which the check finds by its subject."""
     return _learning(lambda: pulse_followup.act(pulse_store, card_id, now=time.time() if now is None else now,
-                                                chat=pulse_followup.act_chat(chat)))
+                                                chat=pulse_followup.act_chat(chat), new_chat=new_chat is True))
 
 
 def learned(pulse_store: Any, home: Optional[Path] = None, now: Optional[float] = None) -> dict[str, Any]:
@@ -558,13 +735,38 @@ def learned(pulse_store: Any, home: Optional[Path] = None, now: Optional[float] 
     what learning holds about each thing it has votes for, strongest first
     (pulse_prefs' Learned.preferences), a chat's with its profile, id and
     title, as What Pulse left out names it (``_chat_title``). A reset
-    lesson about a chat carries the same."""
-    found = pulse_store.learned(time.time() if now is None else now).preferences()
+    lesson about a chat carries the same. Then each kind whose habits hold
+    its pushes (``habit_entries``), with no votes or effect: its quiet parts,
+    the ones the user acts in and the counts behind them."""
+    now = time.time() if now is None else now
+    found = pulse_store.learned(now).preferences()
     for entry in found:
         if entry["scope"] == "place":
             entry.update(_chat_of(pulse_store, home, entry["value"]))
+    zone = pulse.report_zone(pulse_store, Path(home), now) if home else pulse_report.zone_for(pulse_store.get("time_zone"))
+    found += habit_entries(pulse_store, zone, now)
     lessons = [_reset_entry(pulse_store, home, lesson) for lesson in pulse_learning.learned(pulse_store)]
     return {"lessons": lessons, "levels": pulse_learning.levels(pulse_store), "preferences": found}
+
+
+def habit_entries(pulse_store: Any, zone: Any, now: float) -> list[dict]:
+    """Each kind whose habits hold its pushes (pulse_learning.quiet_parts),
+    for What Pulse learned: {"scope": "habit", "value": kind, "quiet": the
+    parts its pushes wait past, "acts_in": the parts the user acts on them
+    in, "parts": {part: {"acted", "pushes"}}}, by kind. An app from before
+    habits (no `pulse_habits` capability) skips the scope."""
+    out = []
+    for kind, parts in sorted(pulse_learning.habits(pulse_store, zone, now).items()):
+        quiet = pulse_learning.quiet_parts(pulse_store, kind, zone, now, parts)
+        if not quiet:
+            continue
+        acts = sorted((part for part, (done, total) in parts.items()
+                       if total >= pulse_prefs.HABIT_MIN and done >= pulse_prefs.HABIT_ACTS * total),
+                      key=pulse_hours.PARTS.index)
+        out.append({"scope": pulse_prefs.HABIT, "value": kind, "quiet": sorted(quiet, key=pulse_hours.PARTS.index),
+                    "acts_in": acts, "parts": {part: {"acted": done, "pushes": total}
+                                               for part, (done, total) in sorted(parts.items())}})
+    return out
 
 
 def _reset_entry(pulse_store: Any, home: Optional[Path], lesson: dict) -> dict:
@@ -700,12 +902,23 @@ def bring_up(pulse_store: Any, candidate_id: Any, home: Optional[Path] = None,
     card = pulse_store.card(card_id) if card_id is not None else None
     if card is None:
         raise Refused("invalid", field="id")
-    entry = pulse_learning.card_entry(card, pulse_store.done_marks([card["id"]]).get(card["id"]))
-    # As the feed lists it: a card from a Kanban task's worker names the task.
-    task = (pulse_followup.worker_tasks(Path(home), [card]) if home is not None else {}).get(
-        (card.get("profile") or "", card.get("chat_id") or ""))
+    entry = pulse_learning.card_entry(card, pulse_store.done_marks([card["id"]]).get(card["id"]),
+                                      pulse_store.acted_at([card["id"]]).get(card["id"]))
+    # As the feed lists it: a card from a Kanban task's worker names the task,
+    # one whose chat Do it goes past says so (issue 3827), and one of a kind
+    # Do it got done lately says where.
+    key = (card.get("profile") or "", card.get("chat_id") or "")
+    workers = pulse_followup.worker_tasks(Path(home), [card]) if home is not None else {}
+    task = workers.get(key)
     if task is not None:
         entry["kanban_task"] = task
+    chat = pulse.home_chat(pulse_store, Path(home))[0] if home is not None else None
+    reason = _do_it_elsewhere(home, [card], chat, workers, now).get(key)
+    if reason:
+        entry["do_it_elsewhere"] = reason
+    like = _do_it_likes(pulse_store, home, [card], chat, workers, now).get(card["id"])
+    if like is not None:
+        entry["do_it_like"] = like
     return entry
 
 
@@ -729,12 +942,15 @@ def state(pulse_store: Any, home: Path, now: Optional[float] = None) -> dict[str
     running = _number(ticked) and now - ticked <= pulse.STALE_TICK_S
     lease = pulse_store.get(pulse_delivery.store.LEADER)
     zone = pulse.report_zone(pulse_store, Path(home), now)
+    trouble = pulse.turn_trouble(pulse_store, zone) if pulse_store.get("enabled") else None
     usage = pulse_store.get("memory_usage")
     usage = usage if isinstance(usage, dict) else {}
     day = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
     used, _ = pulse._spent_today(pulse_store, "memory", day)
     follow_used, follow_cap = pulse._spent_today(pulse_store, "followup", day)
     profiles = pulse_store.get("report_profiles")
+    others = [name for name, _ in pulse.report.profile_homes(Path(home))]
+    left_out = set(pulse_store.excluded_profiles())
     follow_usage = pulse_store.get("followup_usage")
     follow_usage = follow_usage if isinstance(follow_usage, dict) else {}
     return {
@@ -744,7 +960,10 @@ def state(pulse_store: Any, home: Path, now: Optional[float] = None) -> dict[str
         # Why this dashboard can't run it, as Settings says it (notifier#513).
         "host_problem": "" if running else pulse.host_problem(),
         "home_chat": {"id": chat.chat_id, "title": chat.title, "pinned": bool(chat.pinned)} if chat else None,
-        "home_problem": problem,
+        # Its turns failing in a row (pulse.turn_trouble) is said here too, so
+        # every Settings > Pulse that shows the chat's problem shows it.
+        "home_problem": "\n".join(part for part in (problem, (trouble or {}).get("line", "")) if part),
+        "turn_trouble": trouble,
         "home_title": pulse_store.get("home_title") or "Pulse",
         # The profile Pulse runs in: Set up Pulse makes the chat there (issue 1681).
         "profile": pulse_proposals.profile_name(Path(home)),
@@ -762,7 +981,10 @@ def state(pulse_store: Any, home: Path, now: Optional[float] = None) -> dict[str
         "next_report_at": pulse.report.next_time(now, zone, pulse_store.get("report_time"))
         if pulse_store.get("daily_report") else None,
         "report_profiles": "all" if profiles == "all" else "this",
-        "other_profiles": [name for name, _ in pulse.report.profile_homes(Path(home))] if profiles == "all" else [],
+        # The other profiles it reads, and the ones left out by name that
+        # are there now (issue 3241); a plugin without the second can't leave any out.
+        "other_profiles": [name for name in others if name not in left_out] if profiles == "all" else [],
+        "excluded_profiles": [name for name in others if name in left_out],
         "memory": bool(pulse_store.get("memory")),
         "memory_counts": pulse_store.item_counts(),
         "followups": bool(pulse_store.get("followups")),

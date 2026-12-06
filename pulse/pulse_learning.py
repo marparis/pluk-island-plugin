@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_learning.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_learning.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """What the user's ratings and reasons change (designs/pulse-learning.md).
 
@@ -174,6 +174,27 @@ def skips_seen(pulse_store: store.PulseStore, kind: str) -> bool:
 def closed_parts(pulse_store: store.PulseStore, kind: str) -> set[str]:
     """The parts of the day "wrong time" closed for the kind's pushes."""
     return {lesson["value"] for lesson in pulse_store.lessons(kind, PART) if lesson["value"] in hours.PARTS}
+
+
+def habits(pulse_store: store.PulseStore, zone: Any, now: float) -> dict[str, dict[str, tuple[int, int]]]:
+    """Each kind's pushes lately by the part of the day they came in, as
+    (acted on, counted) (pulse_prefs.habits), without what a reset forgot.
+    With the night turned off, its hours count as a part the user may act
+    in (issue 1332): they push like the rest of the day."""
+    resets = tuple((row["kind"], row["value"], float(row["created_at"])) for row in pulse_store.lessons(what=RESET))
+    names = hours.bounds(pulse_store)
+    return prefs.habits(pulse_store.signals(now - prefs.HABIT_S - prefs.IGNORED_S), lambda at: hours.part(names, zone, at),
+                        now, resets, with_night=hours.night(pulse_store) is None)
+
+
+def quiet_parts(pulse_store: store.PulseStore, kind: str, zone: Any, now: float,
+                parts: Optional[dict[str, tuple[int, int]]] = None) -> set[str]:
+    """The parts of the day the user's habits quieted for the kind's
+    pushes (pulse_prefs.quiet_parts), never the night, nor one Wrong time
+    closed already (that's the user's own word). ``parts``: the kind's
+    ``habits``, for a caller that read them already."""
+    parts = habits(pulse_store, zone, now).get(kind, {}) if parts is None else parts
+    return prefs.quiet_parts(parts) - {hours.NIGHT} - closed_parts(pulse_store, kind)
 
 
 def rules(pulse_store: store.PulseStore, kind: str) -> list[dict]:
@@ -447,8 +468,11 @@ def left_out_card(pulse_store: store.PulseStore, found: dict, *, kinds: tuple[st
     return row
 
 
-def card_entry(card: dict, done: Optional[dict] = None) -> dict[str, Any]:
-    """``done``: its done mark, as ``done_marks`` gives it. ``learned``: the
+def card_entry(card: dict, done: Optional[dict] = None, acted_at: Optional[float] = None) -> dict[str, Any]:
+    """``done``: its done mark, as ``done_marks`` gives it. ``acted_at``:
+    when Do it was last tapped on it, as ``acted_at`` gives it, or None: the
+    app keeps a card tapped Do it on up, in progress, until it's done, put
+    away or back (notifier issue 1234). ``learned``: the
     biggest part learning played in bringing it up (``factor_entry``), or
     None. ``back``: why it came back after a Do it that stalled
     (pulse_followup.UNSENT, NOT_DONE, or ""), and ``back_acted_at`` when
@@ -458,6 +482,7 @@ def card_entry(card: dict, done: Optional[dict] = None) -> dict[str, Any]:
                                         "briefed_at", "brief", "dismissed_at", "rest_until", "rating", "reason",
                                         "rated_at", "back", "back_acted_at")}
     return {**entry, "done_at": done["done_at"] if done else None, "done_by": done["done_by"] if done else "",
+            "acted_at": acted_at,
             "learned": factor_entry(card.get("learned")), "looked": store.looked_labels(card.get("looked"))}
 
 
@@ -672,8 +697,12 @@ def reset(pulse_store: store.PulseStore, scope: Any, value: Any, now: float) -> 
     """Forgets what learning holds about one thing (pulse_prefs.forget): a
     kind, a place or a timing (``scope`` "kind", "place" or "timely", with
     the attribute's value as pulse_prefs.preferences gives it), a kind's
-    loudness ("loud", with the kind), or everything ("everything", no
-    value). The lesson; undoing it counts the signals again."""
+    loudness ("loud", with the kind; "quiet", as What Pulse learned lists
+    a kind its ignored pushes made quieter, is the same reset), a kind's
+    habits ("habit", with the kind: when its pushes may go), or everything
+    ("everything", no value). The lesson; undoing it counts the
+    signals again."""
+    scope = prefs.LOUD if scope == prefs.QUIET else scope
     if not isinstance(scope, str) or scope not in prefs.RESET_SCOPES:
         raise Invalid("scope")
     value = value if isinstance(value, str) else None
@@ -712,8 +741,10 @@ def describe(lesson: dict) -> str:
 def preference_words(scope: str, value: str, chat_title: Optional[str] = None) -> str:
     """What a preference or a reset is about, in words for `pulse learned`;
     ``chat_title``: a chat place's title, when it's known."""
-    if scope == prefs.LOUD:
+    if scope in (prefs.LOUD, prefs.QUIET):
         return f"how loudly {KIND_NAMES.get(value, value)} come up"
+    if scope == prefs.HABIT:
+        return f"when you act on {KIND_NAMES.get(value, value)}"
     if scope == "kind":
         return f"{KIND_NAMES.get(value, value)} items"
     if scope == "timely":

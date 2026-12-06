@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 # Changed for PLUK Island: its own loop slot, apart from Conduit's; thread names.
 """Pulse, slice 0: the home chat delivery probe (designs/proactivity.md 6.4-6.4.2, 7.6).
@@ -54,7 +54,7 @@ import types
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from hermes_constants import get_hermes_home
 
@@ -114,6 +114,10 @@ RATINGS_EVERY_S = 300.0
 RATINGS_DAYS = 3
 # Quiet chats are looked for this often (or when `pulse memory now` asks).
 MEMORY_EVERY_S = 300.0
+# Between runs, how often memory looks for a chat with a day or a time said
+# in it that went quiet (_dated_early); when it last did, in this process.
+DATED_CHECK_S = 60.0
+_dated_checked_at = 0.0
 TICK_S = 30.0
 # `pulse status` calls the loop stopped after this many missed ticks.
 STALE_TICK_S = 10 * TICK_S
@@ -227,7 +231,7 @@ def lease_on_older_build(lease: Any) -> bool:
 def register(ctx: Any) -> None:
     """Starts the Pulse loop for this load. It only acts in a process that
     hosts Conduit's chats, and only while Pulse is on."""
-    global _ctx, _thread, _stop, _started_at, _memory_task
+    global _ctx, _thread, _stop, _started_at, _memory_task, _dated_checked_at
     _ctx = ctx
     try:
         ctx.register_auxiliary_task(memory.TASK, display_name=memory.TASK_NAME, description=memory.TASK_DESCRIPTION)
@@ -237,6 +241,7 @@ def register(ctx: Any) -> None:
     if _thread is not None and _thread.is_alive() and not _stop.is_set():
         return  # loaded again without an unload: the running loop serves the new context
     _started_at = time.time()
+    _dated_checked_at = 0.0  # a new loop looks for dated chats from its first tick
     # Each loop has its own stop, so one still winding down never resumes.
     _stop = threading.Event()
     _thread = threading.Thread(target=_run, args=(_stop,), name="pluk-pulse", daemon=True)
@@ -802,6 +807,13 @@ def tick(now: Optional[float] = None) -> None:
     brief.settle(pulse_store, now)
     # Suggestions whose turn's message is in get their cards, after the turn's own.
     proposals.settle(pulse_store, home, now)
+    # And what the user said they'd do by a time, with nothing on the phone
+    # for it: the model never suggested those on its own (2026-12-03).
+    if looks_first(pulse_store):
+        try:
+            proposals.from_memory(pulse_store, home, now, report_zone(pulse_store, home, now))
+        except Exception:  # noqa: BLE001 — a suggestion is never worth a tick
+            logger.exception("Pulse couldn't make suggestions from memory")
     # A look ahead's card held for a brief that didn't take it that day (it
     # failed, or Pulse went quiet) goes to the screen at midnight, so a later
     # brief doesn't say "tomorrow" about today.
@@ -813,6 +825,8 @@ def tick(now: Optional[float] = None) -> None:
     pulse_store.prune_cards(CARDS_KEEP, held_before=now - HELD_DAYS * 86400.0)
     pulse_store.prune_candidates(now - candidates.JOURNAL_DAYS * 86400.0)
     pulse_store.prune_signals(now - prefs.KEEP_S)
+    # A push left alone is a false alarm that what Pulse learned weighs.
+    pulse_store.note_ignored(now)
     # Claims too, with memory off: they're kept a month at most.
     pulse_store.prune_claims(now - claims.KEEP_S)
     pulse_store.prune_spot_entries(now - spots.KEEP_S)
@@ -1320,7 +1334,8 @@ def _maybe_memory(pulse_store: store.PulseStore, home: Path, now: float) -> None
     if not pulse_store.get("memory"):
         return  # an ask made while memory was off doesn't fire when it's turned on
     last = pulse_store.get("memory_run_at")
-    if not asked and isinstance(last, (int, float)) and now - last < MEMORY_EVERY_S:
+    early = not asked and isinstance(last, (int, float)) and now - last < MEMORY_EVERY_S
+    if early and not _dated_early(pulse_store, home, last, now):
         return
     since = pulse_store.get("memory_since")
     if not isinstance(since, (int, float)) or isinstance(since, bool):
@@ -1338,15 +1353,34 @@ def _maybe_memory(pulse_store: store.PulseStore, home: Path, now: float) -> None
     _memory_thread.start()
 
 
-def memory_sources(pulse_store: store.PulseStore, home: Path, home_chat_id: str,
-                   profiles: Optional[str] = None) -> list[tuple[str, Path, str]]:
+def _dated_early(pulse_store: store.PulseStore, home: Path, last: float, now: float) -> bool:
+    """Whether memory runs before its MEMORY_EVERY_S: a chat has a line of
+    the user's naming a day or a time, unread and quiet for
+    memory.DATED_IDLE_S (pulse_memory.dated_due). Asked at most every
+    DATED_CHECK_S, and never within DATED_IDLE_S of the last run."""
+    global _dated_checked_at
+    if now - last < memory.DATED_IDLE_S or now - _dated_checked_at < DATED_CHECK_S:
+        return False
+    _dated_checked_at = now
+    try:
+        chat, _ = home_chat(pulse_store, home)
+        if chat is None:
+            return False
+        sources = memory_sources(pulse_store, home, chat.chat_id)
+        return memory.dated_due(pulse_store, sources, now=now)
+    except Exception:  # noqa: BLE001 — the run comes at its usual time
+        logger.debug("conduit_push: Pulse couldn't check chats for dates", exc_info=True)
+        return False
+
+
+def memory_sources(pulse_store: store.PulseStore, home: Path, home_chat_id: str, profiles: Optional[str] = None,
+                   left_out: Optional[Sequence[str]] = None) -> list[tuple[str, Path, str]]:
     """What memory reads: (profile, home, home chat to leave out), this
-    profile first, then the others when the report reads every profile
-    (``profiles``, else `report_profiles`, is "all")."""
-    sources = [("", Path(home), home_chat_id)]
-    if (pulse_store.get("report_profiles") if profiles is None else profiles) == "all":
-        sources += [(name, path, report.their_home_chat(path)) for name, path in report.profile_homes(home)]
-    return sources
+    profile first, then the others the report reads (report.read_homes:
+    every profile but the ones left out, or none; ``profiles`` and
+    ``left_out`` stand in for the settings)."""
+    return [("", Path(home), home_chat_id)] + [(name, path, report.their_home_chat(path)) for name, path
+                                               in report.read_homes(pulse_store, home, profiles, left_out)]
 
 
 def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Event) -> None:
@@ -1383,8 +1417,10 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
         if used >= cap and not follows and not acts and not holds and not rests and not founds and not looks \
                 and not moments:
             return  # `pulse status` says so
-        profiles = pulse_store.get("report_profiles")
-        sources = memory_sources(pulse_store, home, home_chat_id, profiles)
+        # Read once, with the sources: a backfill this run finishes counts
+        # for the profiles the run read, whatever the setting says by then.
+        profiles, left_out = pulse_store.get("report_profiles"), pulse_store.excluded_profiles()
+        sources = memory_sources(pulse_store, home, home_chat_id, profiles, left_out)
         route = lent_route(home, home_chat_id)
 
         def ask(instructions: str, text: str, purpose: str = "pulse memory",
@@ -1413,7 +1449,7 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
             try:
                 if used < cap:
                     memory.run(pulse_store, sources, ask, zone=zone, now=now,
-                               reads="all" if profiles == "all" else "this",
+                               reads="all" if profiles == "all" else "this", left_out=left_out,
                                still_leader=lambda: not stopped.is_set() and _leads(pulse_store), budget=cap - used,
                                done=done)
             except Exception:  # noqa: BLE001 — follow-ups on what memory already has still run
@@ -1743,12 +1779,44 @@ def _log_problem(problem: str) -> None:
 
 
 def _probe_due(pulse_store: store.PulseStore, now: float) -> bool:
-    last = pulse_store.last_attempt_at(PROBE)
+    """Whether a delivery check is due: one interval after the last check,
+    and after the last turn of any kind Hermes delivered, which shows as
+    much (on Eric's host four checks a day ran beside four delivered
+    reports, 2026-12-03)."""
+    last = max((at for at in (pulse_store.last_attempt_at(PROBE), pulse_store.last_delivered_at())
+                if at is not None), default=None)
     try:
         interval = float(pulse_store.get("probe_interval_hours")) * 3600.0
     except (TypeError, ValueError):
         interval = store.DEFAULTS["probe_interval_hours"] * 3600.0
     return last is None or now - last >= max(interval, 600.0)
+
+
+# Turns in a row that failed, were refused or never admitted, with none delivered after, before
+# Pulse says it isn't getting through (``turn_trouble``). One report and its two
+# retries make three.
+TROUBLE_AFTER = 3
+# The most counted: past it the line says "100 or more".
+TROUBLE_COUNTED = 100
+
+
+def turn_trouble(pulse_store: store.PulseStore, zone: Any) -> Optional[dict[str, Any]]:
+    """When Pulse's turns keep failing: how many in a row since the last one
+    Hermes delivered, when the first of them was made, and a line saying so
+    for Settings > Pulse, the Pulse screen and `pulse status`; None while
+    they get through. On Eric's host every turn failed for three days and
+    nothing said so: no reports, no briefs, no warning (2026-12-03)."""
+    streak = pulse_store.failing_streak(TROUBLE_COUNTED)
+    if len(streak) < TROUBLE_AFTER:
+        return None
+    since = min(float(row["created_at"]) for row in streak)
+    detail = " ".join(str(streak[0].get("detail") or "").split())[:160]
+    when = datetime.fromtimestamp(since, zone).strftime("%a %d %b %H:%M")
+    count = f"{len(streak)} or more" if len(streak) >= TROUBLE_COUNTED else str(len(streak))
+    line = (f"Pulse's last {count} turns didn't get through, since {when}"
+            + (f" ({detail.rstrip('.')})" if detail else "")
+            + ". Pulse's messages aren't arriving; Hermes' log says why, often its compression or Pulse's model.")
+    return {"failed": len(streak), "since": since, "detail": detail, "line": line}
 
 
 def home_chat(pulse_store: store.PulseStore, home: Path,

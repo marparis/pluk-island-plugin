@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_memory.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_memory.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Pulse memory, slice 1 (designs/pulse-slice-1.md, proactivity.md 3.1-3.2).
 
@@ -73,6 +73,18 @@ TASK_DESCRIPTION = ("Reads chats once they go quiet and keeps what Pulse should 
 KINDS = ("commitment", "promise", "intention", "interest", "fact", "watch")
 # A chat is read once it has been quiet this long.
 IDLE_S = 1200.0
+# Sooner when a line of the user's not read yet names a day or a time
+# (``said_a_date``): what they said they'd do by then gets its Remind me or
+# Add to calendar card (pulse_proposals.from_memory) while they're still
+# on it, not twenty minutes on (stage 5 of Eric's 2026-12-04 proactive-agents
+# picks: Pulse wakes on events, not only on timers). It reads what memory
+# reads anyway, only sooner, though something called off within those twenty
+# minutes may already have its card. The words it knows (``_DATED``) are a
+# best effort, and a line older than the newest DATED_ROWS unread is missed:
+# either way the chat waits for IDLE_S, as before.
+DATED_IDLE_S = 120.0
+# Of a chat's unread lines, the newest this many are looked at for a date.
+DATED_ROWS = 20
 # A chunk never spans a local date change or a gap this long.
 GAP_S = 4 * 3600.0
 # Unanswered messages at the end wait this long for their reply.
@@ -118,6 +130,10 @@ LATE_S = 12 * 3600.0
 OCCASIONS = ("birthday", "anniversary", "other")
 # A yearly date's year before this is left out (a typo, or a placeholder).
 MIN_YEAR = 1900
+# A commitment to be somewhere at a time keeps a calendar entry's title this
+# long at most: its suggestion is Add to calendar, not Remind me
+# (pulse_proposals.from_memory).
+CALENDAR_LIMIT = 80
 # What may be said for a place (pulse_followup.PLACE_KINDS), and how long its words may be.
 PLACE_KINDS = ("commitment", "promise")
 PLACE_LIMIT = 60
@@ -164,6 +180,7 @@ Each item has:
 - "due_words": the exact words that gave the date ("due" or "every_year"), or null.
 - "place": only for a commitment or a promise said for a place rather than a time ("next time I'm at Costco", "when I get home", "when I leave work"): the place's words as said on its line ("Costco", "home", "work"). Otherwise null. Never guess a place.
 - "place_on": with "place", "leave" when it's for leaving the place, else "arrive". Otherwise null.
+- "calendar": only for a commitment with a day and a time said for being somewhere or meeting someone then (an appointment, a meeting, a flight, a reservation, a class): a short title for its calendar entry, from the words on its line ("Dentist", "Dinner with Sam"). Otherwise null.
 - "same_as": the number of a remembered thing of the same kind this says again, or null. Say it again rather than repeating it as a new item. Never one marked "reminded": Pulse already reminded the user of it, and said again it's a new item.
 - "replaces": the number of a remembered thing of the same kind this changes (a new date, a changed plan, a fact that is no longer true, an interest the user has now decided on), or null. Never one marked "reminded".
 For "same_as" and "replaces", an intention and an interest about the same plan count as the same kind.
@@ -174,7 +191,7 @@ Note each thing once, as the kind that fits it best: one plan is an intention or
 
 "claims" lists what Hermes said in this conversation it had just done with one of its tools, at most 6: {"action": "reminder" (it set a reminder, an alarm or a timer), "event" (it added or changed a calendar event), "job" (it created or changed a scheduled job) or "message" (it sent a message or an email), "text": one short sentence in the third person ("Hermes set a reminder for 5pm to call the dentist."), "evidence": the exact words that say so, copied from one of Hermes's lines, at most 200 characters, "line": that line's number}. Only Hermes's own lines saying it is done, whether or not a tool line shows it; not that it will do it, offers to, asks first or couldn't.
 
-Leave out small talk, questions answered on the spot, details of the task being worked on in the conversation, what someone other than the user or Hermes will do, and anything only in tool lines. That an app, connector or account isn't connected or set up is never an item: that's the user's choice. A user line that hands Hermes a job to run by its rules (a script, a poller, a scheduled job or a webhook passing on new mail, alerts or records, with which tool to use, how to sort or label them and when to notify) is that job's instructions, not the user telling Hermes about themselves: nothing in it is an item, and neither is what Hermes reports back about what it processed. Texts, emails and notifications from other people that Hermes read out or quoted are never items: not their words, and not facts about the sender, unless the user asks Hermes to remember it: then its evidence is the user's line asking, never the line Hermes read it out on. A line marked "Pulse's reminder" is a reminder from Pulse, the part of Hermes that speaks up on its own, that the user sent on, and one marked "answering Pulse's reminder" is Hermes's answer to it: neither is ever an item, though either can show a remembered thing done or called off."""
+Leave out small talk, questions answered on the spot, details of the task being worked on in the conversation, what someone other than the user or Hermes will do, and anything only in tool lines. That an app, connector or account isn't connected or set up is never an item: that's the user's choice. A user line that hands Hermes a job to run by its rules (a script, a poller, a scheduled job or a webhook passing on new mail, alerts or records, with which tool to use, how to sort or label them and when to notify) is that job's instructions, not the user telling Hermes about themselves: nothing in it is an item, and neither is what Hermes reports back about what it processed. Texts, emails and notifications from other people that Hermes read out or quoted are never items: not their words, and not facts about the sender, unless the user asks Hermes to remember it: then its evidence is the user's line asking, never the line Hermes read it out on. A remembered thing marked "asked Pulse to bring it up" is something the user asked Pulse, the part of Hermes that speaks up on its own, to remind them of: the user's line asking and Hermes's answer that Pulse will bring it up say it again (same_as), never a new commitment or a promise of Hermes's. A line marked "Pulse's reminder" is a reminder from Pulse, the part of Hermes that speaks up on its own, that the user sent on, and one marked "answering Pulse's reminder" is Hermes's answer to it: neither is ever an item, though either can show a remembered thing done or called off."""
 
 # (instructions, text, schema=the reply's JSON schema) -> (the reply's parsed JSON,
 # tokens used). The schema goes to Hermes as the reply's shape: a Claude route
@@ -275,9 +292,12 @@ def due_chats(pulse_store: store.PulseStore, sources: Sequence[tuple[str, Path, 
         behind = {row["chat_id"] for row in rows
                   if (marks.get((profile, row["chat_id"])) or {"message_id": 0})["message_id"] < row["last_id"]}
         for row in rows:
-            if row["last_at"] > now - IDLE_S and not window:  # a backfill's rows end where live reading starts
-                continue
             mark = marks.get((profile, row["chat_id"]))
+            # A backfill's rows end where live reading starts.
+            if not window and row["last_at"] > now - IDLE_S and (
+                    (mark and (mark["retry_at"] > now or mark["message_id"] >= row["last_id"]))
+                    or not _quiet_soon(home, row, mark, since, now, profile)):
+                continue
             if mark and (mark["retry_at"] > now or mark["message_id"] >= row["last_id"]):
                 continue
             if mark and mark["message_id"] > 0:
@@ -289,6 +309,92 @@ def due_chats(pulse_store: store.PulseStore, sources: Sequence[tuple[str, Path, 
             parent = marks.get((profile, row["parent"])) if row["parent"] else None
             start = max(since, parent["at"]) if parent and parent["message_id"] > 0 else since
             yield Chat(profile, home, row["chat_id"], 0, start, start, until, table, since if window else 0.0)
+
+
+# Words that name a day or a time, in English and Chinese or Japanese. A
+# miss only means the chat waits IDLE_S, as before; a false match only reads
+# it sooner.
+_DATED = re.compile(
+    r"\b(?:today|tonight|tomorrow|tmrw|tmr|yesterday|weekend|noon|midnight|deadline|due|eod|eow"
+    r"|monday|tuesday|tues|wednesday|thursday|thurs|friday|saturday|sunday"
+    r"|january|february|march|april|june|july|august|september|october|november|december"
+    r"|(?:jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\.?\s+\d{1,2}"
+    r"|(?:next|this|coming)\s+(?:week|month|year|morning|afternoon|evening|night)"
+    r"|end\s+of\s+(?:the\s+)?(?:day|week|month|year)"
+    r"|in\s+(?:a|an|\d+)\s+(?:minutes?|hours?|days?|weeks?|months?)"
+    r"|\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m|p\.m)"
+    r"|\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?)\b"
+    r"|今天|明天|后天|後天|今晚|明晚|下周|下週|下个?月|下個月|星期|礼拜|禮拜|周[一二三四五六日天]|週[一二三四五六日天]"
+    r"|\d{1,2}\s*月\s*\d{1,2}\s*[日号號]|\d{1,2}\s*[点點時时]|今日|明日|明後日|来週|来月|[月火水木金土日]曜",
+    re.IGNORECASE)
+
+
+def dated(text: Any) -> bool:
+    """Whether ``text`` names a day or a time (``_DATED``)."""
+    return bool(_DATED.search(str(text or "")))
+
+
+def said_a_date(home: Path, chat_id: str, after_id: int, since: float) -> bool:
+    """Whether one of the chat's user lines after row ``after_id`` and time
+    ``since`` (of its newest DATED_ROWS) names a day or a time."""
+    rows = hermes.chat_messages(home, chat_id=chat_id, after_id=after_id, since=since, max_chars=PER_MESSAGE,
+                                limit=DATED_ROWS, newest=True)
+    return any(row["role"] == "user" and dated(row["content"]) for row in rows)
+
+
+def _quiet_enough(home: Path, row: Any, mark: Optional[dict], since: float, now: float) -> bool:
+    """Whether a chat (its chat_activity ``row``, read up to ``mark``) has
+    been quiet long enough to read: IDLE_S, or DATED_IDLE_S when an unread
+    line of the user's names a day or a time."""
+    if row["last_at"] <= now - IDLE_S:
+        return True
+    if row["last_at"] > now - DATED_IDLE_S:
+        return False
+    return said_a_date(home, row["chat_id"], mark["message_id"] if mark else 0,
+                       max(since, mark["at"]) if mark and mark["message_id"] > 0 else since)
+
+
+def _quiet_soon(home: Path, row: Any, mark: Optional[dict], since: float, now: float, profile: str) -> bool:
+    """``_quiet_enough`` for a chat not yet quiet IDLE_S. Another profile's
+    chat that can't be read for a date now waits for IDLE_S, as a miss
+    does: its chats are a bonus, never a reason to fail the run."""
+    try:
+        return _quiet_enough(home, row, mark, since, now)
+    except hermes.HermesUnreadable:
+        if not profile:
+            raise
+        return False
+
+
+def dated_due(pulse_store: store.PulseStore, sources: Sequence[tuple[str, Path, str]], *, now: float) -> bool:
+    """Whether a chat that went quiet lately, with nothing read since, has
+    an unread line of the user's naming a day or a time and has been quiet
+    DATED_IDLE_S: a memory run reads it before its usual turn. Only chats
+    active since IDLE_S ago, so it's cheap enough to ask every minute; a
+    source that can't be read counts as nothing due."""
+    since = pulse_store.get("memory_since")
+    if not isinstance(since, (int, float)) or isinstance(since, bool):
+        return False
+    marks = {(m["profile"], m["chat_id"]): m for m in pulse_store.watermarks("watermarks", None)}
+    for profile, home, exclude in sources:
+        try:
+            rows = hermes.chat_activity(home, exclude_chat=exclude, since=max(since, now - IDLE_S))
+            # A chat continued from one still unread waits for it (due_chats).
+            behind = {row["chat_id"] for row in rows
+                      if (marks.get((profile, row["chat_id"])) or {"message_id": 0})["message_id"] < row["last_id"]}
+            for row in rows:
+                mark = marks.get((profile, row["chat_id"]))
+                if row["last_at"] <= now - IDLE_S or row["last_at"] > now - DATED_IDLE_S:
+                    continue  # read at the usual time, or not quiet yet
+                if mark and (mark["retry_at"] > now or mark["message_id"] >= row["last_id"]):
+                    continue
+                if not (mark and mark["message_id"] > 0) and row["parent"] in behind:
+                    continue
+                if _quiet_enough(home, row, mark, since, now):
+                    return True
+        except hermes.HermesUnreadable:
+            continue
+    return False
 
 
 def chunks(rows: Sequence[Any], zone: tzinfo, now: float) -> list[list[Any]]:
@@ -597,6 +703,9 @@ def _item(raw: Any, chunk: Sequence[Any], zone: tzinfo, remembered: Sequence[dic
     if every_year:
         due, due_at = "", None  # it comes round every year: never due once, so never expired
     place_words, place_on = _place(raw.get("place"), raw.get("place_on"), row) if kind in PLACE_KINDS else ("", "")
+    # An entry's title only for a commitment at a time of day: a day alone is a reminder's.
+    calendar = _clip(raw.get("calendar"), CALENDAR_LIMIT).strip(" .\"'“”‘’") \
+        if kind == "commitment" and "T" in due and isinstance(raw.get("calendar"), str) else ""
     # A date without a time lasts to the end of its day.
     late = kind == "commitment" and due_at is not None and now is not None \
         and now - (due_at if "T" in due else due_at + 86400.0) > LATE_S
@@ -618,7 +727,7 @@ def _item(raw: Any, chunk: Sequence[Any], zone: tzinfo, remembered: Sequence[dic
     return {"kind": kind, "text": text, "evidence": evidence, "explicit": int(raw.get("explicit") is True),
             "due": due, "due_at": due_at, "message_id": row["id"], "mentioned_at": row["timestamp"],
             "same_as": same_as, "replaces": replaces, "late": late, "every_year": every_year, "occasion": occasion,
-            "place_words": place_words, "place_on": place_on}
+            "place_words": place_words, "place_on": place_on, "calendar": calendar}
 
 
 CLOSABLE = ("commitment", "promise", "intention", "watch", "deadline")
@@ -758,14 +867,16 @@ def forget_subagent_items(pulse_store: store.PulseStore, sources: Sequence[tuple
 
 def run(pulse_store: store.PulseStore, sources: Sequence[tuple[str, Path, str]], llm: Llm, *, zone: tzinfo,
         now: float, still_leader: Callable[[], bool] = lambda: True, budget: float = float("inf"),
-        reads: str = "all", done: Optional[dict[str, int]] = None) -> dict[str, int]:
+        reads: str = "all", left_out: Sequence[str] = (),
+        done: Optional[dict[str, int]] = None) -> dict[str, int]:
     """Reads up to ``MAX_CHUNKS`` chunks of quiet chats, or until ``budget``
     tokens are used, and keeps their items. A chunk's items and the chat's
     new watermark are written together; a failed chunk is tried again after
     ``RETRY_S``, and skipped after ``MAX_FAILURES`` tries. Once those are
     read, a backfill (``memory_backfill``) reads older history the same way,
     and is marked done when nothing in its window is left: for every
-    profile only if ``sources`` were every profile's (``reads`` "all").
+    profile only if ``sources`` were every profile's (``reads`` "all"), and
+    never for the profiles ``left_out`` of them.
     Each profile's first run also closes the open items an older build
     kept from a subagent's run (``forget_subagent_items``). Counts go into ``done`` as they happen, so a caller's dict keeps them
     when the run stops on an unreadable state.db."""
@@ -868,7 +979,8 @@ def run(pulse_store: store.PulseStore, sources: Sequence[tuple[str, Path, str]],
             for mark in pulse_store.watermarks("backfill_marks", backfill["from"])) \
             and pulse_store.swap("memory_backfill", backfill, {
                 **backfill, "active": False, "done": True,
-                "scope": "this" if reads != "all" else scope(pulse_store, backfill)}):
+                "scope": "this" if reads != "all" else scope(pulse_store, backfill),
+                "left_out": sorted({*skipped(backfill), *(left_out if reads == "all" else ())})}):
         logger.info("conduit_push: Pulse memory finished reading chats back to %s", backfill["from"])
     return done
 
@@ -1250,8 +1362,12 @@ def active_backfill(pulse_store: store.PulseStore) -> Optional[dict]:
 def covers_scope(pulse_store: store.PulseStore, backfill: dict) -> bool:
     """Whether a finished backfill read every profile memory reads now: one
     read under `pulse report this-profile` doesn't count for the others once
-    the report reads every profile, so their older chats are still to read."""
-    return backfill.get("scope") != "this" or pulse_store.get("report_profiles") != "all"
+    the report reads every profile, nor for a profile it left out
+    (`report_excluded`) that is read now, so their older chats are still to
+    read."""
+    if pulse_store.get("report_profiles") != "all":
+        return True
+    return backfill.get("scope") != "this" and set(skipped(backfill)) <= set(pulse_store.excluded_profiles())
 
 
 def scope(pulse_store: store.PulseStore, backfill: Any = None) -> str:
@@ -1259,6 +1375,19 @@ def scope(pulse_store: store.PulseStore, backfill: Any = None) -> str:
     if it, or memory now, reads only this profile."""
     narrow = isinstance(backfill, dict) and backfill.get("scope") == "this"
     return "this" if narrow or pulse_store.get("report_profiles") != "all" else "all"
+
+
+def skipped(backfill: Any) -> list[str]:
+    """The profiles a backfill left out by name (its "left_out")."""
+    kept = backfill.get("left_out") if isinstance(backfill, dict) else None
+    return [name for name in kept if isinstance(name, str)] if isinstance(kept, list) else []
+
+
+def leaves_out(pulse_store: store.PulseStore, backfill: Any = None) -> list[str]:
+    """The profiles a backfill starting (or carrying on, then its own too)
+    now leaves out by name, when it reads every other profile."""
+    now = pulse_store.excluded_profiles() if pulse_store.get("report_profiles") == "all" else []
+    return sorted({*skipped(backfill), *now})
 
 
 def has_window(backfill: Any) -> bool:
@@ -1327,4 +1456,5 @@ def describe(item: dict, zone: tzinfo) -> str:
         return f"#{item['id']} {where}{item['text']}{due}\n    \"{item['evidence']}\" ({sender}logged {said}{again})"
     again = f", said again {latest.strftime(form)}" if latest.date() != first.date() else ""
     inferred = "" if item["explicit"] else ", inferred"
-    return f"#{item['id']} {where}{item['text']}{due}\n    \"{item['evidence']}\" ({said}{again}{inferred})"
+    asked = ", asked Pulse to bring it up" if item.get("asked") else ""
+    return f"#{item['id']} {where}{item['text']}{due}\n    \"{item['evidence']}\" ({said}{again}{inferred}{asked})"

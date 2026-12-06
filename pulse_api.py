@@ -11,13 +11,14 @@ phone's calendar) is refused, as Conduit refuses it on a host where no phone sha
     POST /pulse/backfill        {"action": "estimate"|"start"|"stop"|"cancel", "days": 1-365}: read older chats
     GET  /pulse/memory          what Pulse remembers
     POST /pulse/memory/forget   {"id": n}
+    POST /pulse/asks            {"what", "when"? | "at"?}: something the user asks Pulse to bring up later
     GET  /pulse/followups       promises it checks on
-    GET  /pulse/feed            the Pulse screen's cards
+    GET  /pulse/feed            the Pulse screen's cards (a card may carry "do_it_elsewhere" and "do_it_like")
     POST /pulse/feed/seen       {"ids": [n...] | null}
     POST /pulse/rate            {"card": n, "rating": "up"|"down", "reason"?}
     POST /pulse/done            {"card": n, "done": bool}
     POST /pulse/dismiss         {"card": n, "dismissed": bool, "until"?}
-    POST /pulse/acted           {"card": n, "chat"?: {"profile", "id"}}
+    POST /pulse/acted           {"card": n, "chat"?: {"profile", "id"}, "new_chat"?: bool}
     GET  /pulse/learned         what ratings taught it
     POST /pulse/learned/undo    {"id": n}
     POST /pulse/learned/reset   {"scope", "value"}
@@ -180,6 +181,17 @@ async def get_pulse_followups(response: Response) -> Dict[str, Any]:
     return await _route(lambda control, store, home: {"followups": control.followups(store)}, reads_only=True)
 
 
+@router.post("/pulse/asks")
+async def post_pulse_ask(request: Request, response: Response) -> Dict[str, Any]:
+    """{"what": text, "when": "YYYY-MM-DD" | "YYYY-MM-DDTHH:MM" in Pulse's zone, or "at": epoch seconds, or neither
+    for tomorrow morning}: something the user asks Pulse to bring up later (the + on the app's Pulse screen; the
+    pluk_pulse_add tool does the same from a chat). {"item": {"id", "text", "due", "due_at", "at"}}."""
+    _no_store(response)
+    body = await _body(request)
+    return await _route(lambda control, store, home: {"item": control.ask(
+        store, home, body.get("what"), body.get("when"), body.get("at"))}, reads_only=True)
+
+
 @router.post("/pulse/memory/forget")
 async def post_pulse_forget(request: Request, response: Response) -> Dict[str, Any]:
     _no_store(response)
@@ -247,8 +259,8 @@ async def post_pulse_dismiss(request: Request, response: Response) -> Dict[str, 
 async def post_pulse_acted(request: Request, response: Response) -> Dict[str, Any]:
     _no_store(response)
     body = await _body(request)
-    return await _route(lambda control, store, home: {"booked": control.acted(store, body.get("card"), chat=body.get("chat"))},
-                        reads_only=True)
+    return await _route(lambda control, store, home: {"booked": control.acted(
+        store, body.get("card"), chat=body.get("chat"), new_chat=body.get("new_chat"))}, reads_only=True)
 
 
 @router.get("/pulse/learned")

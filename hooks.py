@@ -56,6 +56,10 @@ class Hooks:
         later: Callable[[float, Callable[[], None]], Any] | None = None,
         clock: Callable[[], float] = time.time,
         gate: Any = None,
+        work: Any = None,
+        in_use: Callable[[], bool] = lambda: False,
+        place: Callable[[str], str] = lambda session_id: "",
+        root: Callable[[str], str] = lambda session_id: "",
     ):
         self._enqueue = enqueue
         self._store = store
@@ -65,6 +69,17 @@ class Hooks:
         self._clock = clock
         # Pulse (pulse_hooks.Gate): whether a turn is one of Pulse's own, and what its push says
         self._gate = gate
+        # Bot workstreams (work_hooks.Gate): a workstream's turn sends no push, its waits are named by their ref
+        self._work = work
+        # The user is at the computer, in the Island or the Cockpit (in_use.py, after Conduit): a chat's reply stays there
+        self._in_use = in_use
+        # Where a reply's chat lives, and the chat it continues after a compression (push_place.py, after Conduit)
+        self._place_of = place
+        self._root_of = root
+        # The agent's own "this turn is only a progress update" (progress_only.py, after Conduit): no ready push for it
+        from .progress_only import ProgressOnly
+
+        self.progress_only = ProgressOnly()
         self._lock = threading.Lock()
         self._children: dict[str, None] = {}
         self._clarify_args: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -176,6 +191,7 @@ class Hooks:
         own "waiting on a human" hook carries the words alone."""
         session_id = _text(kwargs.get("session_id"))
         tool = _text(kwargs.get("tool_name"))
+        self.progress_only.tool_started(session_id, tool)
         if tool != "clarify":
             # Pulse's own turn looks things up out of sight: no "at work" on the phone
             if not self._pulse_turn(session_id, kwargs.get("turn_id")):
@@ -188,6 +204,10 @@ class Hooks:
                 while len(self._clarify_args) > 200:
                     del self._clarify_args[next(iter(self._clarify_args))]
         return None
+
+    def post_tool_call(self, **kwargs: Any) -> None:
+        self.progress_only.tool_done(_text(kwargs.get("session_id")), _text(kwargs.get("turn_id")),
+                                     _text(kwargs.get("tool_name")), kwargs.get("result"))
 
     # ------------------------------------------------------------ Hermes rings the user
 
@@ -292,7 +312,9 @@ class Hooks:
             prompt = events.shown_clean(kwargs.get("prompt"), 300)
             questions = [{"qid": "q0", "question": prompt}] if prompt else []
         profile = self._profile()
-        title = self._title(session_id or session_key)
+        # A workstream's question is named by its ref (W3), and its Bot Chat's answer to the wait needs no push
+        wait = self._work.wait_title(session_id or session_key) if self._work is not None else ""
+        title = wait or self._title(session_id or session_key)
         body = questions[0]["question"] if questions else ""
         self._store().note_waiting({
             "id": human_id, "human_id": human_id, "kind": "question", "profile": profile, "session_id": session_id,
@@ -302,6 +324,8 @@ class Hooks:
             events.QUESTION, identifier=events.event_id("input", human_id), profile=profile, session_id=session_id,
             session_key=session_key, platform=platform, title=title, body=body, request_id=human_id, questions=questions,
         ))
+        if wait:
+            self._work.wait_pushed(session_id or session_key)
 
     def pre_approval_request(self, **kwargs: Any) -> None:
         # "smart" is Hermes' own model deciding: nobody is asked. A coalesced request waits on one already shown.
@@ -321,7 +345,10 @@ class Hooks:
         command = kwargs.get("command") if isinstance(kwargs.get("command"), str) else ""
         entry_id = uuid.uuid4().hex
         profile = self._profile()
-        title = self._title(session_id or session_key)
+        wait = self._work.wait_title(session_id or session_key) if self._work is not None else ""
+        title = wait or self._title(session_id or session_key)
+        if self._work is not None:
+            self._work.needs_you(session_id or session_key, description)
         entry = {
             "id": entry_id, "kind": "approval", "profile": profile, "session_id": session_id, "session_key": session_key,
             "platform": platform, "title": title, "description": description, "command": command[:4000], "surface": surface,
@@ -333,6 +360,8 @@ class Hooks:
             events.APPROVAL, identifier=events.event_id("approval", entry_id), profile=profile, session_id=session_id,
             session_key=session_key, platform=platform, title=title, body=description, command=command, request_id=entry_id,
         ))
+        if wait:
+            self._work.wait_pushed(session_id or session_key)
 
     def on_human_input_resolved(self, **kwargs: Any) -> None:
         human_id = _text(kwargs.get("request_id"))
@@ -341,12 +370,17 @@ class Hooks:
         with self._lock:
             for key in [k for k, v in self._human.items() if v[1] == human_id]:
                 del self._human[key]
-        self._resolved(self._store().resolve_waiting(human_id=human_id))
+        entry = self._store().resolve_waiting(human_id=human_id)
+        if self._work is not None and entry:
+            self._work.answered(_text(entry.get("session_id")) or _text(entry.get("session_key")))
+        self._resolved(entry)
 
     def post_approval_response(self, **kwargs: Any) -> None:
         """For an approval Hermes' "waiting on a human" hook did not name (a file-write guard, an older Hermes).
         One that hook named is ended by it, so two approvals of one session are never mixed up."""
         session_key = _text(kwargs.get("session_key"))
+        if self._work is not None:
+            self._work.answered(_text(kwargs.get("session_id")) or session_key)
         if session_key:
             self._resolved(self._store().resolve_waiting(session_key=session_key, kind="approval", unlinked=True))
 
@@ -371,8 +405,15 @@ class Hooks:
         if self._is_child(session_id) or platform in LOCAL_PLATFORMS:
             return
         turn_id = _text(kwargs.get("turn_id"))
+        if self._work is not None and self._work.turn_ended(session_id, response):
+            return  # a workstream's turn tells its Bot Chat, whose answer is the one push
         title = ""
-        if self._pulse_turn(session_id, turn_id):
+        pulse = self._pulse_turn(session_id, turn_id)
+        if not pulse and not self._scheduled(platform) and self._at_computer():
+            return  # the Island or the Cockpit shows this reply; Pulse's and a scheduled job's still go to the phone
+        if not pulse and self.progress_only.quiet(session_id, turn_id):
+            return  # the agent said this turn is only a progress update while the work goes on
+        if pulse:
             # Pulse's own turn: its reply is pushed only when it is news (a follow-up, a report worth a push), titled
             # by what it is, with its words kept home when they are private (Pulse decides: pulse.pushes, push_copy).
             if not self._gate.pushes(session_id, turn_id, response):
@@ -387,6 +428,7 @@ class Hooks:
         ready = events.build(
             events.REPLY, identifier=events.event_id("response", turn_id or uuid.uuid4().hex, session_id), profile=self._profile(),
             session_id=session_id, platform=platform, title=title or self._title(session_id), body=body, chat=chat, thread=thread,
+            place="" if pulse else self._where(session_id), root=self._root(session_id),
         )
         if not turn_id:
             self._enqueue(ready)
@@ -406,6 +448,24 @@ class Hooks:
             _cancel(old_timer)
             self._enqueue(old_ready)
 
+    def _where(self, session_id: str) -> str:
+        try:
+            return self._place_of(session_id)
+        except Exception:  # noqa: BLE001 - a push never fails on its place
+            return ""
+
+    def _root(self, session_id: str) -> str:
+        try:
+            return self._root_of(session_id)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _at_computer(self) -> bool:
+        try:
+            return bool(self._in_use())
+        except Exception:  # noqa: BLE001 - cannot tell, so the push goes out
+            return False
+
     def _settle(self, key: tuple[str, str], *, send: bool) -> bool:
         with self._lock:
             held = self._ready.pop(key, None)
@@ -422,6 +482,7 @@ class Hooks:
         platform = _text(kwargs.get("platform"))
         if self._is_child(session_id):
             return
+        self.progress_only.ended(session_id)
         if self._pulse_turn(session_id, turn_id):
             # Pulse's own turn: a reply it pushes goes as any other; a failure is Pulse's to record, not the phone's
             answered = not kwargs.get("interrupted") and kwargs.get("failed") is not True
@@ -429,6 +490,12 @@ class Hooks:
             with self._lock:
                 self._progress.pop(session_id, None)
             self._gate.turn_ended(session_id, turn_id)
+            return
+        if self._work is not None and self._work.turn_finished(session_id, kwargs):
+            # a workstream's turn, settled and told to its Bot Chat: no push and no failure notice of its own
+            self._settle((session_id, turn_id), send=False)
+            with self._lock:
+                self._progress.pop(session_id, None)
             return
         # A turn that hit its step limit still answered: its reply goes out, not a failure (Conduit's rule).
         answered = (not kwargs.get("interrupted") and kwargs.get("failed") is not True
@@ -451,6 +518,7 @@ class Hooks:
         self._enqueue(events.build(
             events.FAILED, identifier=events.event_id("failure", turn_id, session_id), profile=self._profile(),
             session_id=session_id, platform=platform, title=self._title(session_id),
+            place=self._where(session_id), root=self._root(session_id),
         ))
 
 

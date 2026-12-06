@@ -104,12 +104,17 @@ def register(ctx: Any) -> bool:
     except Exception:  # noqa: BLE001
         logger.info("pluk_notify: Pulse is not available on this Hermes", exc_info=True)
         return False
+    marked = False
     for name, function in (("pre_llm_call", pre_llm_call), ("pre_tool_call", pre_tool_call),
                            ("post_tool_call", post_tool_call)):
         try:
             ctx.register_hook(name, function)
+            marked = marked or name == "pre_llm_call"
         except Exception:  # noqa: BLE001 - an older Hermes without this hook
             logger.info("pluk_notify: this Hermes has no %s hook for Pulse", name)
+    # The loop only runs once Pulse's turns are recognised (pre_llm_call registered): without this, every tick
+    # stopped at once and Pulse never read a chat, sent a report or made a card.
+    module.turns_marked = marked
     try:
         module.register(ctx)
     except Exception:  # noqa: BLE001

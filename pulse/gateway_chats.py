@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, gateway_chats.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, gateway_chats.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """The chats the gateway's session authority runs (hermes-conduit#1618).
 

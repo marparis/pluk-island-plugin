@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_brief.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_brief.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Pulse's morning brief: every day at the brief time (07:00 in the
 report's time zone by default, an hour before the first report, so the two
@@ -122,8 +122,8 @@ def context(home: Path, pulse_store: store.PulseStore, cards: list[dict], *, hom
         ref = candidates.reminder_ref if what == "reminder" else candidates.event_ref
         return {n for n, entry in enumerate(entries) if entry.get("id") and ref(entry) in refs}
 
-    phone = report.phone_context(home, now, leave_out=on_phone_cards)[0]
-    since = report.window_start(pulse_store, now)
+    phone = report.phone_context(home, now, leave_out=on_phone_cards, zone=zone)[0]
+    since = report.window_start(pulse_store, now, zone)
     start = datetime.fromtimestamp(since, zone).strftime("%a %d %b %H:%M")
     logged = report.inbox_context(home, since, title=LOGGED_TITLE.format(start=start))
     nothing = ("" if held or listed or logged

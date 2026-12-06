@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.195.4, pulse_quiet.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_quiet.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Quiet times: when Pulse keeps to itself.
 
@@ -17,6 +17,9 @@ when the quiet begins doesn't go.
 Memory keeps reading chats, a Do it check still runs (the user asked for
 it), a card put off with Not now still comes back on the screen, and a
 report or delivery check asked for by hand still goes.
+The first report after quiet days still reads what came in during them:
+its look back stretches over them (pulse_report.look_back_limit,
+notifier#1189).
 """
 
 from __future__ import annotations
