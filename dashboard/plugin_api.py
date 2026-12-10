@@ -83,7 +83,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key")})
 
 
 lib = _library()
@@ -835,6 +835,18 @@ async def get_seen(response: Response, after: float = 0.0) -> Dict[str, Any]:
     _limited("read")
     rows = await asyncio.to_thread(lambda: lib.store.Store().seen_after(after))
     return {"ok": True, "seen": rows, "now": time.time()}
+
+
+@router.get("/signin-health")
+async def get_signin_health(response: Response) -> Dict[str, Any]:
+    """Why the apps get signed out: whether the password sign-in has a fixed key, and the Dashboard's newest refusals
+    (time, kind and short reason only, from its audit log)."""
+    _no_store(response)
+    _limited("read")
+    from hermes_constants import get_hermes_home
+
+    report = await asyncio.to_thread(lambda: lib.signin_key.health(get_hermes_home()))
+    return {"ok": True, **report}
 
 
 @router.get("/mutes")

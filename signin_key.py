@@ -18,6 +18,8 @@ import os
 import re
 import secrets
 import tempfile
+import json
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -116,3 +118,69 @@ def ensure(home: Path, environ: Optional[Mapping[str, str]] = None) -> str:
             os.unlink(lock)
         except OSError:
             pass
+
+
+# ---- what the apps are told about it (GET /signin-health) ----------------------------------------------------------
+
+#: When this process started: a refusal soon after it, with no fixed key, is a restart that signed the apps out.
+STARTED_AT = time.time()
+#: The refusals the Dashboard's audit log (logs/dashboard-auth.log, one JSON object a line) notes when an app's session is
+#: turned down. Only their time, kind and Hermes' short reason travel: never an address, a path or a token.
+_REFUSALS = {"refresh_failure", "session_verify_failure", "session_rejected", "token_auth_failure", "ws_ticket_rejected", "native_token_failure"}
+_WORD = re.compile(r"^[a-z0-9_.:-]{1,60}$")
+_TAIL_BYTES = 256 * 1024
+
+
+def key_state(home: Path, environ: Mapping[str, str], config: Optional[Mapping[str, Any]] = None) -> str:
+    """'not_password' (another sign-in), 'active' (the running Dashboard uses a fixed key), 'next_start' (written, used
+    from the Dashboard's next start) or 'missing'."""
+    config = _read_config(home) if config is None else config
+    section = _basic_section(config)
+    if section is None and not any(k.startswith("HERMES_DASHBOARD_BASIC_AUTH_") and k != ENV_NAME and v for k, v in environ.items()):
+        return "not_password"
+    if _usable(environ.get(ENV_NAME)) or (section is not None and _usable(section.get("secret"))):
+        return "active"
+    return "missing" if needed(home, environ, config) else "next_start"
+
+
+def _tail_lines(path: Path) -> list:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - _TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    return lines[1:] if size > _TAIL_BYTES else lines  # the first may be cut
+
+
+def refusals(home: Path, limit: int = 5) -> list:
+    """The newest refusals, newest first: {"at", "event", "reason"}."""
+    logs = home / "logs"
+    lines = _tail_lines(logs / "dashboard-auth.log")
+    if len(lines) < 50:
+        lines = _tail_lines(logs / "dashboard-auth.log.1") + lines
+    out = []
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("event") not in _REFUSALS:
+            continue
+        at, reason = entry.get("ts"), entry.get("reason")
+        out.append({
+            "at": at if isinstance(at, str) and len(at) <= 40 else "",
+            "event": entry["event"],
+            "reason": reason if isinstance(reason, str) and _WORD.match(reason) else "",
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def health(home: Path, environ: Optional[Mapping[str, str]] = None) -> dict:
+    environ = os.environ if environ is None else environ
+    return {"key": key_state(home, environ), "started_at": STARTED_AT, "refusals": refusals(home)}
