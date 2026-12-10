@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from . import events
+from . import events, handoffs, unasked, watches, goals
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -29,12 +29,28 @@ logger = logging.getLogger(__name__)
 READY_GRACE_S = 60.0
 # "The agent is at work" is told at most this often for one session: enough to follow, never a stream.
 PROGRESS_EVERY_S = 25.0
+# While a turn works with nothing new to say (a long tool), "at work" is told again every 45 s, so the phone can take its
+# line off by itself 2 min after the last word: a server that died leaves no line saying an agent works. It stops once the
+# session's hooks were silent for 600 s, when Hermes' own watchdog ends the turn (agent/turn_liveness.py). The idea and the
+# beat come from Redde (goosehouse-llc/redde).
+HEARTBEAT_S = 45.0
+HEARTBEAT_SILENCE_S = 600.0
 # Two calls are never closer than this (Conduit's rule against being pestered).
 CALL_GAP_S = 120.0
+# The gap is this short when the user picked up the last call (after Redde): they are there and listening
+ANSWERED_CALL_GAP_S = 60.0
+# At most this many calls a day, all agents together (after Redde)
+CALLS_PER_DAY = 20
 # The two hooks that describe one approval fire back to back.
 PAIRING_WINDOW_S = 5.0
 CLARIFY_ARGS_S = 120.0
 MAX_TRACKED = 2000
+# A model call that failed: how long the plugin waits for any sign of life before it says the turn failed. Hermes may
+# retry the call, or wait out a rate limit, and a turn it gives up on does not always end with on_session_end (the idea
+# and the delays come from Redde, goosehouse-llc/redde).
+FAILED_AFTER_S = 20.0
+FAILED_RETRIED_AFTER_S = 150.0
+FAILED_RATE_LIMITED_AFTER_S = 660.0
 # A turn of a script, a one-shot or a Kanban worker is not a conversation (Conduit's AUTOMATION_SOURCES).
 AUTOMATION_SOURCES = frozenset({"tool", "oneshot", "kanban"})
 # The user is at that very terminal: a push would only repeat what the screen shows.
@@ -60,6 +76,7 @@ class Hooks:
         in_use: Callable[[], bool] = lambda: False,
         place: Callable[[str], str] = lambda session_id: "",
         root: Callable[[str], str] = lambda session_id: "",
+        waits: Callable[[], dict[str, int]] | None = None,
     ):
         self._enqueue = enqueue
         self._store = store
@@ -76,6 +93,12 @@ class Hooks:
         # Where a reply's chat lives, and the chat it continues after a compression (push_place.py, after Conduit)
         self._place_of = place
         self._root_of = root
+        # How long Hermes waits for an approval and a question (delivery.waits: its config)
+        if waits is None:
+            from .delivery import waits as read_waits
+
+            waits = read_waits
+        self._waits = waits
         # The agent's own "this turn is only a progress update" (progress_only.py, after Conduit): no ready push for it
         from .progress_only import ProgressOnly
 
@@ -87,6 +110,11 @@ class Hooks:
         self._progress: dict[str, float] = {}  # session id -> when "at work" was last told
         self._calls: dict[str, str] = {}  # session id -> why the agent wants to ring the user, until its turn ends
         self._ready: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {}
+        self._failing: dict[str, Any] = {}  # session id -> the timer of a failed model call, until a sign of life
+        self._beats: dict[str, tuple[Any, str, str]] = {}  # session id -> (heartbeat timer, tool, platform) while at work
+        # session id -> (done, total, the item under way): the agent's own to-do list, for the phone's live line (after Redde)
+        self._plans: dict[str, tuple[int, int, str]] = {}
+        self._heard: dict[str, float] = {}  # session id -> when one of its hooks was last heard
 
     @staticmethod
     def _timer(delay: float, work: Callable[[], None]) -> Any:
@@ -98,7 +126,12 @@ class Hooks:
     def unload(self) -> None:
         with self._lock:
             pending, self._ready = list(self._ready.values()), {}
+            failing, self._failing = list(self._failing.values()), {}
+            failing += [beat[0] for beat in self._beats.values()]
+            self._beats = {}
         for _, timer in pending:
+            _cancel(timer)
+        for timer in failing:
             _cancel(timer)
 
     # ------------------------------------------------------------ who is asking
@@ -206,8 +239,75 @@ class Hooks:
         return None
 
     def post_tool_call(self, **kwargs: Any) -> None:
-        self.progress_only.tool_done(_text(kwargs.get("session_id")), _text(kwargs.get("turn_id")),
-                                     _text(kwargs.get("tool_name")), kwargs.get("result"))
+        tool = _text(kwargs.get("tool_name"))
+        self.progress_only.tool_done(_text(kwargs.get("session_id")), _text(kwargs.get("turn_id")), tool, kwargs.get("result"))
+        if tool == handoffs.TOOL:
+            handoffs.keep()
+        if tool in events.TODO_TOOLS:
+            self._note_plan(_text(kwargs.get("session_id")), kwargs.get("result"))
+
+    def _note_plan(self, session_id: str, result: Any) -> None:
+        """The agent's to-do list after its todo_list call (the whole list each time): how far it is, for "3 of 6"."""
+        plan = events.plan_progress(result)
+        if not session_id or plan is None:
+            return
+        with self._lock:
+            self._plans.pop(session_id, None)
+            self._plans[session_id] = plan
+            while len(self._plans) > 200:
+                del self._plans[next(iter(self._plans))]
+
+    # ------------------------------------------------------------ a model call that failed, and nothing after
+
+    def api_request_error(self, **kwargs: Any) -> None:
+        """A model call failed. If nothing else happens in its session for a while (no retry that works, no end of
+        turn), the turn is told as failed, with the provider's words. Any sign of life cancels it (alive)."""
+        session_id = _text(kwargs.get("session_id"))
+        platform = _text(kwargs.get("platform"))
+        turn_id = _text(kwargs.get("turn_id"))
+        if (not session_id or self._is_child(session_id) or platform in LOCAL_PLATFORMS or self._automation(platform)
+                or self._pulse_turn(session_id, turn_id)):
+            return
+        delay = failed_delay(kwargs)
+        reason = failure_words(kwargs)
+        profile = self._profile()
+        timer = self._later(delay, lambda: self._failed_quietly(session_id, turn_id, platform, profile, reason))
+        with self._lock:
+            earlier = self._failing.pop(session_id, None)
+            self._failing[session_id] = timer
+            while len(self._failing) > 200:
+                _cancel(self._failing.pop(next(iter(self._failing))))
+        if earlier is not None:
+            _cancel(earlier)
+
+    def alive(self, session_id: Any) -> None:
+        """Any hook of a session after a failed model call: the turn goes on, or ends and says so itself."""
+        sid = _text(session_id)
+        if not sid:
+            return
+        with self._lock:
+            self._heard.pop(sid, None)
+            self._heard[sid] = self._clock()
+            while len(self._heard) > 500:
+                del self._heard[next(iter(self._heard))]
+            timer = self._failing.pop(sid, None)
+        if timer is not None:
+            _cancel(timer)
+
+    def _failed_quietly(self, session_id: str, turn_id: str, platform: str, profile: str, reason: str) -> None:
+        with self._lock:
+            self._failing.pop(session_id, None)
+            self._calls.pop(session_id, None)
+            self._progress.pop(session_id, None)
+        if turn_id:
+            self._settle((session_id, turn_id), send=False)
+        self._work_over(session_id, told_otherwise=True)
+        # the same id as on_session_end's failure: if Hermes says it too, the phone hears it once
+        self._enqueue(events.build(
+            events.FAILED, identifier=events.event_id("failure", turn_id or uuid.uuid4().hex, session_id), profile=profile,
+            session_id=session_id, platform=platform, title=self._title(session_id), body=reason,
+            place=self._where(session_id), root=self._root(session_id),
+        ))
 
     # ------------------------------------------------------------ Hermes rings the user
 
@@ -226,7 +326,13 @@ class Hooks:
             return {"ok": False, "error": "bad_request", "note": "Give one short sentence in `reason`: why you call, and the news."}
         if self._is_child(session):
             return {"ok": False, "error": "not_here", "note": "Only the main conversation can ring the user."}
-        wait = CALL_GAP_S - (self._clock() - settings["last_call_at"])
+        if self._profile() in settings.get("calls_off", []):
+            return {"ok": False, "error": "calls_off", "note": "The user has not allowed this agent to call. Say it in your reply instead."}
+        if store.calls_today(self._clock()) >= CALLS_PER_DAY:
+            return {"ok": False, "error": "too_many", "note": f"You rang the user {CALLS_PER_DAY} times today already. Put the news in your reply."}
+        last = store.last_call()
+        gap = ANSWERED_CALL_GAP_S if last and last.get("answered") else CALL_GAP_S
+        wait = gap - (self._clock() - settings["last_call_at"])
         if wait > 0:
             return {"ok": False, "error": "too_soon", "note": f"You rang the user moments ago. Put the news in your reply; you may call again in {int(wait) + 1} seconds."}
         with self._lock:
@@ -245,6 +351,7 @@ class Hooks:
         identifier = events.event_id("call", session_id, int(self._clock()))
         title = self._title(session_id)
         # kept for the PC too: the Island rings with its call screen (GET /calls)
+        store.count_call(self._clock())
         store.note_call(self._clock(), {"id": identifier, "profile": self._profile(), "session_id": session_id, "title": title,
                                         "reason": why})
         self._enqueue(events.build(
@@ -268,16 +375,60 @@ class Hooks:
         platform = self._ambient_platform()
         if platform in LOCAL_PLATFORMS or self._automation(platform) or self._scheduled(platform):
             return
+        self._tell_at_work(session_id, tool, platform, now)
+        self._beat(session_id, tool, platform)
+
+    def _tell_at_work(self, session_id: str, tool: str, platform: str, now: float) -> None:
+        with self._lock:
+            plan = self._plans.get(session_id)
         self._enqueue(events.build(
             events.PROGRESS, identifier=events.event_id("progress", session_id, int(now)), profile=self._profile(),
             session_id=session_id, platform=platform, title=self._title(session_id), tool=tool,
+            step=plan,
         ))
+
+    def _beat(self, session_id: str, tool: str, platform: str) -> None:
+        """Keeps "at work" alive on the phone while the turn goes on (HEARTBEAT_S); the latest tool is the one told."""
+        with self._lock:
+            held = self._beats.get(session_id)
+            if held is not None:
+                self._beats[session_id] = (held[0], tool, platform)
+                return
+            self._heard.setdefault(session_id, self._clock())
+        timer = self._later(HEARTBEAT_S, lambda: self._heartbeat(session_id))
+        with self._lock:
+            self._beats[session_id] = (timer, tool, platform)
+
+    def _heartbeat(self, session_id: str) -> None:
+        now = self._clock()
+        with self._lock:
+            held = self._beats.pop(session_id, None)
+            last = self._progress.get(session_id)
+            heard = self._heard.get(session_id, now)
+        if held is None or last is None or now - heard > HEARTBEAT_SILENCE_S:
+            return  # the turn is over, or Hermes went silent: the phone's line runs out by itself
+        _, tool, platform = held
+        if now - last >= HEARTBEAT_S - 1:
+            with self._lock:
+                if session_id not in self._progress:
+                    return
+                self._progress[session_id] = now
+            self._tell_at_work(session_id, tool, platform, now)
+        self._beat(session_id, tool, platform)
+
+    def _stop_beat(self, session_id: str) -> None:
+        with self._lock:
+            held = self._beats.pop(session_id, None)
+        if held is not None:
+            _cancel(held[0])
 
     def _work_over(self, session_id: str, told_otherwise: bool) -> None:
         """The turn ended. A reply or a failure that goes out says so by itself; a turn that ends without one (stopped,
         or with nothing to say) gets its own short word, so the phone's "at work" notification never outlives it."""
+        self._stop_beat(session_id)
         with self._lock:
             was_told = self._progress.pop(session_id, None) is not None
+            self._plans.pop(session_id, None)
         if was_told and not told_otherwise:
             self._enqueue(events.build(
                 events.ENDED, identifier=events.event_id("ended", session_id, int(self._clock())), profile=self._profile(),
@@ -323,6 +474,7 @@ class Hooks:
         self._enqueue(events.build(
             events.QUESTION, identifier=events.event_id("input", human_id), profile=profile, session_id=session_id,
             session_key=session_key, platform=platform, title=title, body=body, request_id=human_id, questions=questions,
+            expires=self._expires(events.QUESTION),
         ))
         if wait:
             self._work.wait_pushed(session_id or session_key)
@@ -359,6 +511,7 @@ class Hooks:
         self._enqueue(events.build(
             events.APPROVAL, identifier=events.event_id("approval", entry_id), profile=profile, session_id=session_id,
             session_key=session_key, platform=platform, title=title, body=description, command=command, request_id=entry_id,
+            expires=self._expires(events.APPROVAL),
         ))
         if wait:
             self._work.wait_pushed(session_id or session_key)
@@ -384,6 +537,14 @@ class Hooks:
         if session_key:
             self._resolved(self._store().resolve_waiting(session_key=session_key, kind="approval", unlinked=True))
 
+    def _expires(self, kind: str) -> int | None:
+        """When Hermes stops waiting for a request of [kind] asked now (unix seconds); None when it waits without end."""
+        try:
+            wait = self._waits().get(kind)
+        except Exception:  # noqa: BLE001 - cannot tell: the phone keeps it until "it is settled"
+            return None
+        return int(self._clock()) + wait if isinstance(wait, int) and wait > 0 else None
+
     def _resolved(self, entry: dict[str, Any] | None) -> None:
         if not entry:
             return
@@ -405,6 +566,8 @@ class Hooks:
         if self._is_child(session_id) or platform in LOCAL_PLATFORMS:
             return
         turn_id = _text(kwargs.get("turn_id"))
+        if self._scheduled(platform):
+            self._after_scheduled(session_id, response)
         if self._work is not None and self._work.turn_ended(session_id, response):
             return  # a workstream's turn tells its Bot Chat, whose answer is the one push
         title = ""
@@ -424,11 +587,16 @@ class Hooks:
         body = events.plain_text(response)
         if not body or events.is_silent_response(response) or self._automation(platform):
             return
+        scheduled = self._scheduled(platform)
+        # a scheduled watch that found nothing says so, and nobody is told (unasked.py, after Redde)
+        if scheduled and unasked.is_nothing_new(body):
+            return
         chat, thread = self._place() if platform == "telegram" else ("", "")
         ready = events.build(
             events.REPLY, identifier=events.event_id("response", turn_id or uuid.uuid4().hex, session_id), profile=self._profile(),
             session_id=session_id, platform=platform, title=title or self._title(session_id), body=body, chat=chat, thread=thread,
             place="" if pulse else self._where(session_id), root=self._root(session_id),
+            unasked=pulse or scheduled, urgent=scheduled and unasked.is_urgent(body),
         )
         if not turn_id:
             self._enqueue(ready)
@@ -447,6 +615,25 @@ class Hooks:
         for old_ready, old_timer in overflow:
             _cancel(old_timer)
             self._enqueue(old_ready)
+
+    def _after_scheduled(self, session_id: str, response: Any) -> None:
+        """A scheduled run ended: a watch counts it (slows or pauses when it keeps finding nothing), and a goal's
+        checkpoint keeps its PROGRESS line (pauses after two weeks without a step done). Never stops the push."""
+        try:
+            text = response if isinstance(response, str) else ""
+            found = bool(text.strip()) and not events.is_silent_response(text) and not unasked.is_nothing_new(events.plain_text(text))
+            store = self._store()
+            watches.after_run(session_id, found, self._profile(), set(store.settings()["watches"]), store.folder)
+            job_id = watches.job_of(session_id)
+            if job_id:
+                from cron import jobs
+
+                job = jobs.get_job(job_id) or {}
+                goal_id = goals.goal_of_prompt(job.get("prompt"))
+                if goal_id and goals.checkpoint(goal_id, job_id, text):
+                    jobs.pause_job(job_id, goals.PAUSE_REASON)
+        except Exception:  # noqa: BLE001 - the reply goes out whatever this does
+            logger.debug("pluk_notify: a scheduled run's bookkeeping failed", exc_info=True)
 
     def _where(self, session_id: str) -> str:
         try:
@@ -520,6 +707,27 @@ class Hooks:
             session_id=session_id, platform=platform, title=self._title(session_id),
             place=self._where(session_id), root=self._root(session_id),
         ))
+
+
+def failed_delay(call: dict[str, Any]) -> float:
+    """How long a failed model call waits for a sign of life: longer when Hermes retries it, longest on a rate limit."""
+    reason = _text(call.get("reason")).lower()
+    error = call.get("error") if isinstance(call.get("error"), dict) else {}
+    kind = _text(error.get("type")).lower()
+    if call.get("status_code") == 429 or "rate" in reason or "rate" in kind:
+        return FAILED_RATE_LIMITED_AFTER_S
+    retries, most = call.get("retry_count"), call.get("max_retries")
+    retried = call.get("retryable") is True and not (isinstance(retries, int) and isinstance(most, int) and retries >= most)
+    return FAILED_RETRIED_AFTER_S if retried else FAILED_AFTER_S
+
+
+def failure_words(call: dict[str, Any]) -> str:
+    """"HTTP 429: <the provider's message>", at most 300 characters, or the message alone."""
+    error = call.get("error") if isinstance(call.get("error"), dict) else {}
+    message = events.shown_clean(error.get("message"), 300)
+    code = call.get("status_code")
+    words = f"HTTP {code}: {message}" if isinstance(code, int) and message else f"HTTP {code}" if isinstance(code, int) else message
+    return words[:300]
 
 
 def _cancel(timer: Any) -> None:

@@ -38,6 +38,15 @@ them. Nothing new listens on the network.
     /workstreams... a bot's work: its workstreams, their settings and the user's actions on them (work_api.py)
     GET  /memory    a profile's memory, entry by entry (MEMORY.md: what the agent learned; USER.md: what it knows of the user)
     POST /memory    adds, corrects or forgets one entry, through Hermes' own memory store (memory_files.py)
+    GET  /todos     the user's task list (todos.py), open items first
+    POST /todos     adds one: {text, due?: "YYYY-MM-DD[ HH:MM]", zone?}; an item with a time is reminded by push
+    POST /todos/{id}  ticks, unticks, renames or moves one: {done?, text?, due?, zone?}
+    DELETE /todos/{id}  removes one
+    POST /turn-note  {digest, note}: a note from turn_notes.NOTES for the next message with that text, given to its
+                     turn by pre_llm_call and never stored in it; or {session_id, note} for every turn of a session
+                     (an incognito chat); {applied: false} when this Hermes has no such hook
+    GET  /calendar  the user's Google Calendar between `start` and `end`, through Hermes' google-workspace skill
+                    (calendar_today.py): title, times and place only; connected: false when the skill is not set up
     GET  /reply-speed  how fast a chat's newest replies were written (tokens per second), reply_speed.py
     POST /answer    deny one waiting approval (the "Deny" button of a notification), or allow it once ("Approve",
                     after Conduit 0.216): only with the whole command the notification showed, the same as the one
@@ -74,7 +83,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches")})
 
 
 lib = _library()
@@ -300,7 +309,12 @@ async def get_settings(response: Response) -> Dict[str, Any]:
     _no_store(response)
     _limited("read")
     settings = await asyncio.to_thread(lambda: lib.store.Store().settings())
-    return {"ok": True, "calls": settings["calls"]}
+    return _shown_settings(settings)
+
+
+def _shown_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+    return {"ok": True, "calls": settings["calls"], "ask_handoff": settings["ask_handoff"], "daily_limit": settings["daily_limit"],
+            "quiet": settings["quiet"], "event_reminders": settings["event_reminders"], "calls_off": settings["calls_off"]}
 
 
 @router.post("/settings")
@@ -308,10 +322,30 @@ async def post_settings(request: Request, response: Response) -> Dict[str, Any]:
     _no_store(response)
     _limited("pair")
     body = await _body(request)
-    if not isinstance(body.get("calls"), bool):
-        raise HTTPException(status_code=400, detail="`calls` must be true or false")
-    await asyncio.to_thread(lambda: lib.store.Store().set_calls(body["calls"]))
-    return {"ok": True, "calls": body["calls"]}
+    calls, ask = body.get("calls"), body.get("ask_handoff")
+    limit, quiet, reminders, zone = body.get("daily_limit"), body.get("quiet"), body.get("event_reminders"), body.get("zone")
+    calls_off = body.get("calls_off")
+    if all(v is None for v in (calls, ask, limit, quiet, reminders, calls_off)) or any(v is not None and not isinstance(v, bool) for v in (calls, ask, reminders)):
+        raise HTTPException(status_code=400, detail="`calls`, `ask_handoff` and `event_reminders` must be true or false")
+    if zone is not None and not isinstance(zone, str):
+        raise HTTPException(status_code=400, detail="`zone` is a time zone's name")
+
+    def change() -> Dict[str, Any]:
+        store = lib.store.Store()
+        if calls is not None:
+            store.set_calls(calls)
+        if ask is not None:
+            store.set_ask_handoff(ask)
+        store.set_quiet(limit, quiet, reminders, zone)
+        if calls_off is not None:
+            store.set_calls_off(calls_off)
+        return store.settings()
+
+    try:
+        settings = await asyncio.to_thread(change)
+    except lib.store.StoreError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    return _shown_settings(settings)
 
 
 # ------------------------------------------------------------ artifacts
@@ -562,6 +596,220 @@ async def get_pair_desktop_claim(request: Request, response: Response) -> Dict[s
     return {"ok": True, **found}
 
 
+# ------------------------------------------------------------ the task list and the calendar (the Brief's Today card)
+
+
+def _todo_error(error: Exception) -> HTTPException:
+    return HTTPException(status_code=getattr(error, "status", 400), detail=str(error))
+
+
+@router.get("/todos")
+async def get_todos(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "items": await asyncio.to_thread(lib.todos.items)}
+
+
+@router.post("/todos")
+async def post_todo(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        item = await asyncio.to_thread(lambda: lib.todos.add(body.get("text"), body.get("due"), body.get("zone"), by="app"))
+    except lib.todos.TodoError as error:
+        raise _todo_error(error) from None
+    return {"ok": True, "item": item}
+
+
+@router.post("/todos/{ident}")
+async def change_todo(ident: str, request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    if not any(k in body for k in ("done", "text", "due")):
+        raise HTTPException(status_code=400, detail="nothing to change")
+    try:
+        item = await asyncio.to_thread(lambda: lib.todos.change(ident, done=body.get("done"), text=body.get("text"),
+                                                                 due=body["due"] if "due" in body else "keep", zone=body.get("zone")))
+    except lib.todos.TodoError as error:
+        raise _todo_error(error) from None
+    return {"ok": True, "item": item}
+
+
+@router.delete("/todos/{ident}")
+async def delete_todo(ident: str, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    if not await asyncio.to_thread(lambda: lib.todos.remove(ident)):
+        raise HTTPException(status_code=404, detail="no such item")
+    return {"ok": True}
+
+
+@router.post("/turn-note")
+async def post_turn_note(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    if not lib.turn_notes.hooked:
+        return {"ok": True, "applied": False}
+    try:
+        if "session_id" in body and "digest" not in body:
+            await asyncio.to_thread(lambda: lib.turn_notes.put_session(body.get("session_id"), body.get("note")))
+        else:
+            await asyncio.to_thread(lambda: lib.turn_notes.put(body.get("digest"), body.get("note")))
+    except lib.turn_notes.NoteError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    return {"ok": True, "applied": True}
+
+
+# ------------------------------------------------------------ watches, keep in mind, goals, a topic in every memory
+# (ideas from Redde, goosehouse-llc/redde; watches.py, keep_in_mind.py, goals.py)
+
+
+@router.get("/watches")
+async def get_watches(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "watches": await asyncio.to_thread(lambda: lib.store.Store().settings()["watches"])}
+
+
+@router.post("/watches")
+async def post_watches(request: Request, response: Response) -> Dict[str, Any]:
+    """{job_id, watch: true | false}."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    if not isinstance(body.get("watch"), bool):
+        raise HTTPException(status_code=400, detail="`watch` is true or false")
+    try:
+        await asyncio.to_thread(lambda: lib.store.Store().set_watch(body.get("job_id"), body["watch"]))
+    except lib.store.StoreError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    return {"ok": True, "watches": await asyncio.to_thread(lambda: lib.store.Store().settings()["watches"])}
+
+
+@router.get("/keep-in-mind")
+async def get_keep_in_mind(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "facts": await asyncio.to_thread(lib.keep_in_mind.facts)}
+
+
+@router.post("/keep-in-mind")
+async def post_keep_in_mind(request: Request, response: Response) -> Dict[str, Any]:
+    """{action: add, text} or {action: remove, id}: the list after it."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        if body.get("action") == "add":
+            rows = await asyncio.to_thread(lambda: lib.keep_in_mind.add(body.get("text")))
+        elif body.get("action") == "remove":
+            rows = await asyncio.to_thread(lambda: lib.keep_in_mind.remove(body.get("id")))
+        else:
+            raise HTTPException(status_code=400, detail="`action` is add or remove")
+    except lib.keep_in_mind.FactError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    return {"ok": True, "facts": rows}
+
+
+@router.get("/goals")
+async def get_goals(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "goals": await asyncio.to_thread(lib.goals.goals)}
+
+
+@router.post("/goals")
+async def post_goals(request: Request, response: Response) -> Dict[str, Any]:
+    """{action: tick, goal_id, step_id, done} or {action: remove, goal_id}: the goals after it."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        if body.get("action") == "tick":
+            await asyncio.to_thread(lambda: lib.goals.tick(body.get("goal_id"), body.get("step_id"), body.get("done")))
+        elif body.get("action") == "remove":
+            await asyncio.to_thread(lambda: lib.goals.remove(body.get("goal_id")))
+        else:
+            raise HTTPException(status_code=400, detail="`action` is tick or remove")
+    except lib.goals.GoalError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    return {"ok": True, "goals": await asyncio.to_thread(lib.goals.goals)}
+
+
+def _all_profiles() -> list:
+    """default, then every profile Hermes has a folder for."""
+    root = _profile_home("default")
+    names = ["default"]
+    try:
+        names += sorted(p.name for p in (root / "profiles").iterdir() if p.is_dir() and lib.events.profile_name(p.name) == p.name)
+    except OSError:
+        pass
+    return names
+
+
+@router.get("/memory/search")
+async def search_memory(response: Response, q: str = Query(..., min_length=2, max_length=80)) -> Dict[str, Any]:
+    """A topic in every agent's memory: each entry that names it, to forget the ones the user ticks (POST /memory remove)."""
+    _no_store(response)
+    _limited("read")
+    needle = " ".join(q.split()).casefold()
+
+    def find() -> list:
+        hits = []
+        for profile in _all_profiles():
+            try:
+                read = lib.memory_files.read(_profile_home(profile))
+            except Exception:  # noqa: BLE001 - one profile that cannot be read does not hide the others
+                continue
+            for target in lib.memory_files.TARGETS:
+                for entry in (read.get(target) or {}).get("entries") or []:
+                    if needle in entry.casefold():
+                        hits.append({"profile": profile, "target": target, "entry": entry})
+                        if len(hits) >= 100:
+                            return hits
+        return hits
+
+    return {"ok": True, "hits": await asyncio.to_thread(find)}
+
+
+@router.post("/seen")
+async def post_seen(request: Request, response: Response) -> Dict[str, Any]:
+    """A conversation was read on one device: its reply notification goes off the others. Only the ids travel."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    profile, session_id = body.get("profile"), body.get("session_id")
+    if not isinstance(profile, str) or not lib.events.routing_id(session_id) or lib.events.profile_name(profile) != profile:
+        raise HTTPException(status_code=400, detail="`profile` and `session_id` name a conversation")
+    event = lib.events.build(lib.events.SEEN, identifier=lib.events.event_id("seen", profile, session_id, int(__import__("time").time() // 30)),
+                             profile=profile, session_id=session_id)
+    result = await asyncio.to_thread(lambda: lib.delivery.deliver(event))
+    # kept a while for the PC, which asks for it (GET /seen) while it shows notifications
+    await asyncio.to_thread(lambda: lib.store.Store().note_seen(profile, session_id))
+    return {"ok": True, "sent": result["sent"]}
+
+
+@router.get("/calendar")
+async def get_calendar(response: Response, start: str = Query(..., max_length=40), end: str = Query(..., max_length=40)) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    from datetime import datetime
+
+    try:
+        if datetime.fromisoformat(start.replace("Z", "+00:00")) >= datetime.fromisoformat(end.replace("Z", "+00:00")):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail="`start` and `end` must be ISO times, start first") from None
+    try:
+        answer = await asyncio.to_thread(lambda: lib.calendar_today.read(start, end))
+    except Exception:  # noqa: BLE001 - the skill failed or took too long: the Brief says it could not read
+        answer = {"connected": True, "events": [], "failed": True}
+    return {"ok": True, **answer}
+
+
 @router.get("/calls")
 async def get_calls(response: Response, after: float = 0.0) -> Dict[str, Any]:
     """The calls Hermes made after `after` (seconds since 1970): the Island rings for each, as the phone does."""
@@ -569,6 +817,24 @@ async def get_calls(response: Response, after: float = 0.0) -> Dict[str, Any]:
     _limited("read")
     rows = await asyncio.to_thread(lambda: lib.store.Store().calls_after(after))
     return {"ok": True, "calls": rows, "now": time.time()}
+
+
+@router.post("/call-answered")
+async def post_call_answered(request: Request, response: Response) -> Dict[str, Any]:
+    """{id}: the user picked up this call, on the phone or the PC; that agent may ring again after a minute."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    return {"ok": True, "answered": await asyncio.to_thread(lambda: lib.store.Store().call_answered(body.get("id")))}
+
+
+@router.get("/seen")
+async def get_seen(response: Response, after: float = 0.0) -> Dict[str, Any]:
+    """The conversations read on another device after `after`: the PC takes their notification off too."""
+    _no_store(response)
+    _limited("read")
+    rows = await asyncio.to_thread(lambda: lib.store.Store().seen_after(after))
+    return {"ok": True, "seen": rows, "now": time.time()}
 
 
 @router.get("/mutes")
@@ -705,15 +971,49 @@ def deny_here(entry: Dict[str, Any], reason: str, choice: str = "deny") -> bool:
         return False
 
 
+def answer_here(entry: Dict[str, Any], value: str) -> bool:
+    """Answers the question [entry] names from a notification's button, if it waits in THIS process. Strict: the
+    session has one question waiting, it is the same question, and [value] is one of its own choices (never typed
+    words); anything else is answered in the app. Uses Hermes' own clarify queue (tools/clarify_gateway.py). The idea
+    comes from Redde (goosehouse-llc/redde)."""
+    session_key = entry.get("session_key")
+    questions = entry.get("questions")
+    if not isinstance(session_key, str) or not session_key or not isinstance(questions, list) or len(questions) != 1:
+        return False
+    try:
+        from tools import clarify_gateway
+    except Exception:  # noqa: BLE001 - not a Hermes process (tests), or an older Hermes
+        return False
+    try:
+        pending = clarify_gateway.get_pending_for_session(session_key, include_choice_prompts=True)
+        if pending is None or pending.multi_select or not pending.choices:
+            return False
+        if str(pending.question or "").strip() != str((questions[0] or {}).get("question") or "").strip():
+            return False
+        if value not in pending.choices:
+            return False
+        return bool(clarify_gateway.resolve_gateway_clarify(pending.clarify_id, value))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @router.post("/answer")
 async def post_answer(request: Request, response: Response) -> Dict[str, Any]:
     _no_store(response)
     _limited("answer")
     body = await _body(request)
     choice = body.get("choice")
-    if choice not in ("deny", "once"):
-        raise HTTPException(status_code=400, detail="choice is deny or once")
+    if choice not in ("deny", "once", "answer"):
+        raise HTTPException(status_code=400, detail="choice is deny, once or answer")
     entry = await asyncio.to_thread(lambda: lib.store.Store().get_waiting(body.get("request_id")))
+    if choice == "answer":
+        value = body.get("value")
+        if entry is None or entry.get("kind") != "question":
+            return {"ok": True, "handled": False, "why": "gone"}
+        if not isinstance(value, str) or not value or len(value) > 300:
+            return {"ok": True, "handled": False, "why": "in_app"}
+        handled = await asyncio.to_thread(answer_here, entry, value)
+        return {"ok": True, "handled": bool(handled), "why": "" if handled else "in_app"}
     if entry is None or entry.get("kind") != "approval":
         return {"ok": True, "handled": False, "why": "gone"}
     if choice == "once":

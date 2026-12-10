@@ -1,0 +1,151 @@
+"""Turn notes the user never sees (the idea comes from Redde, goosehouse-llc/redde).
+
+An app that sends a message spoken aloud used to add a line to it ("answer in a few short sentences..."): the line was
+stored with the message, seen by Telegram and every other client, and it changed the prompt's prefix. Now the app
+leaves a note here first, under the SHA-256 of the message's text, then sends the message as typed; the
+``pre_llm_call`` hook gives the note to that turn as its context, so the stored message stays as the user said it.
+
+An incognito chat leaves its note once for the whole session instead, under the session's id, for a day.
+
+Only notes from the closed list below can be left: an app picks one by name, it never writes the agent's context.
+A message's note lasts ten minutes, so a message waiting in the queue keeps it. The notes live in one small file under the
+plugin's lock, because the route and the turn may run in different Hermes processes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+FILE = "turn_notes.json"
+KEY = "notes"
+TTL_S = 600
+MAX_NOTES = 50
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+
+# The only notes an app can ask for, by name.
+NOTES = {
+    "spoken": ("(Message dit à voix haute, la réponse sera lue à voix haute : réponds en quelques phrases courtes, "
+               "comme on parle, sans liste ni mise en forme.)"),
+    "incognito": ("(Chat incognito : l'utilisateur ne veut pas que cet échange soit gardé. N'enregistre rien en mémoire ni "
+                  "dans son profil, ne crée ni compétence ni tâche planifiée, et n'en parle pas ailleurs.)"),
+}
+# The notes that may be left for a whole session, and for how long.
+SESSION_NOTES = {"incognito"}
+SESSION_TTL_S = 86400
+_SESSION_ID = re.compile(r"^[A-Za-z0-9_\-:.]{1,128}$")
+
+
+# Whether this Hermes took the hook: when it did not, the route says so and the app adds its line itself.
+hooked = False
+
+
+class NoteError(ValueError):
+    pass
+
+
+def digest(text: Any) -> str:
+    """The key of a message: the SHA-256 of its text, spaces around it left out."""
+    return hashlib.sha256(str(text or "").strip().encode("utf-8")).hexdigest()
+
+
+def _store(folder: Optional[Path]):
+    from .store import Store, data_dir
+
+    return Store(Path(folder) if folder is not None else data_dir())
+
+
+def _prune(table: dict[str, Any], now: float) -> None:
+    for key in [k for k, v in table.items() if not isinstance(v, dict) or now - float(v.get("at") or 0) > _ttl(k)]:
+        table.pop(key, None)
+    while len(table) > MAX_NOTES:
+        oldest = min(table, key=lambda k: float(table[k].get("at") or 0))
+        table.pop(oldest, None)
+
+
+def put(key: Any, note: Any, folder: Optional[Path] = None, *, now: Optional[float] = None) -> None:
+    """Leaves note `note` (a name from NOTES) for the message whose digest is `key`; a second one adds to the first."""
+    if not isinstance(key, str) or not _DIGEST.match(key):
+        raise NoteError("`digest` must be the SHA-256 of the message, in hex")
+    if note not in NOTES:
+        raise NoteError("unknown note")
+    _put(key, note, folder, now)
+
+
+def put_session(session_id: Any, note: Any, folder: Optional[Path] = None, *, now: Optional[float] = None) -> None:
+    """Leaves note `note` (one of SESSION_NOTES) for every turn of session `session_id`, for a day."""
+    if not isinstance(session_id, str) or not _SESSION_ID.match(session_id):
+        raise NoteError("`session_id` is not a session id")
+    if note not in SESSION_NOTES:
+        raise NoteError("unknown note")
+    _put("session:" + session_id, note, folder, now)
+
+
+def _ttl(key: str) -> int:
+    return SESSION_TTL_S if key.startswith("session:") else TTL_S
+
+
+def _put(key: str, note: str, folder: Optional[Path], now: Optional[float]) -> None:
+    stamp = time.time() if now is None else now
+
+    def change(table: dict[str, Any]) -> None:
+        _prune(table, stamp)
+        before = table.get(key)
+        names = [n for n in (before.get("notes") or [before.get("note")]) if n in NOTES] if isinstance(before, dict) else []
+        table[key] = {"notes": sorted(set(names + [note])), "at": stamp}
+        _prune(table, stamp)
+
+    _store(folder)._update(FILE, KEY, change)
+
+
+def _texts(entry: Any, ttl: int, stamp: float) -> list[str]:
+    if not isinstance(entry, dict) or stamp - float(entry.get("at") or 0) > ttl:
+        return []
+    names = entry.get("notes") or [entry.get("note")]
+    return [NOTES[n] for n in names if isinstance(n, str) and n in NOTES]
+
+
+def note_for(text: Any, folder: Optional[Path] = None, *, now: Optional[float] = None, session_id: Any = None) -> Optional[str]:
+    """The notes left for a message with this text, and for its session, while they last; None when there are none."""
+    stamp = time.time() if now is None else now
+    table = _store(folder)._read(FILE, KEY)
+    found: list[str] = []
+    if isinstance(session_id, str) and session_id:
+        found += _texts(table.get("session:" + session_id), SESSION_TTL_S, stamp)
+    if isinstance(text, str) and text.strip():
+        found += [t for t in _texts(table.get(digest(text)), TTL_S, stamp) if t not in found]
+    return "\n\n".join(found) or None
+
+
+def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
+    try:
+        note = note_for(kwargs.get("user_message"), session_id=kwargs.get("session_id"))
+    except Exception:  # noqa: BLE001 - a note that can't be read is no note
+        logger.debug("pluk_notify: a turn note could not be read", exc_info=True)
+        note = ""
+    try:
+        # a scheduled job's turn reads what the user asked to keep in mind (keep_in_mind.py)
+        from . import keep_in_mind
+
+        kept = keep_in_mind.context_for(kwargs.get("session_id"))
+    except Exception:  # noqa: BLE001
+        kept = ""
+    both = "\n\n".join(x for x in (note, kept) if x)
+    return {"context": both} if both else None
+
+
+def register(ctx: Any) -> bool:
+    global hooked
+    try:
+        ctx.register_hook("pre_llm_call", pre_llm_call)
+        hooked = True
+        return True
+    except Exception:  # noqa: BLE001 - an older Hermes without this hook: the apps keep adding the line themselves
+        logger.info("pluk_notify: this Hermes has no pre_llm_call hook for turn notes")
+        return False

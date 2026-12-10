@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import events, sealing
+from . import events, sealing, unasked
 
 FOLDER = "pluk-notify"
 SERVICE_ACCOUNT = "service-account.json"
@@ -32,6 +32,7 @@ DEVICES = "devices.json"
 WAITING = "waiting.json"
 STATUS = "status.json"
 SETTINGS = "settings.json"
+SEEN_FILE = "seen.json"
 MUTES = "mutes.json"
 # The last calls Hermes made, for the PC to ring too (GET /calls): only these few, never the chats' words.
 CALLS = "calls.json"
@@ -347,8 +348,18 @@ class Store:
     def settings(self) -> dict[str, Any]:
         value = _read_json(self.folder / SETTINGS)
         value = value if isinstance(value, dict) else {}
-        return {"calls": value.get("calls") is True, "last_call_at": float(value.get("last_call_at") or 0),
-                "telegram": telegram_keys(value.get("telegram")), "cron_act": _job_ids(value.get("cron_act"))}
+        return {"calls": value.get("calls") is True, "ask_handoff": value.get("ask_handoff") is True,
+                "last_call_at": float(value.get("last_call_at") or 0),
+                "telegram": telegram_keys(value.get("telegram")), "cron_act": _job_ids(value.get("cron_act")),
+                # what agents send of themselves (unasked.py), the reminder before each event (event_reminders.py),
+                # the calls of the day, and the user's time zone (the app's), for all of these
+                "daily_limit": unasked.limit_of(value.get("daily_limit")), "quiet": unasked.quiet_of(value.get("quiet")),
+                "event_reminders": value.get("event_reminders") is True, "zone": unasked.zone_of(value.get("zone")),
+                "calls_day": str(value.get("calls_day") or ""), "calls_count": int(value.get("calls_count") or 0),
+                # the scheduled jobs that are watches (watches.py), and the agents not allowed to ring
+                "watches": _job_ids(value.get("watches")),
+                "calls_off": [p for p in value.get("calls_off") if isinstance(p, str) and events.profile_name(p) == p][:50]
+                if isinstance(value.get("calls_off"), list) else []}
 
     def cron_act(self) -> set[str]:
         """The scheduled jobs delivered to a Bot Chat that the bot acts on (a turn); any other just shows its report
@@ -364,6 +375,22 @@ class Store:
                 current.append(job_id)
             _write_json(self.folder / SETTINGS, {**self.settings(), "cron_act": current[-MAX_CRON_ACT:]})
 
+    def set_watch(self, job_id: Any, watch: bool) -> None:
+        """Whether a scheduled job is a watch: it slows down, then pauses, when it keeps finding nothing (watches.py)."""
+        if not isinstance(job_id, str) or not _JOB_ID.match(job_id):
+            raise StoreError("bad_job", "A scheduled job is named by its id.")
+        with _exclusive(self.folder):
+            current = [j for j in self.settings()["watches"] if j != job_id]
+            if watch:
+                current.append(job_id)
+            _write_json(self.folder / SETTINGS, {**self.settings(), "watches": current[-MAX_CRON_ACT:]})
+
+    def set_calls_off(self, profiles: Any) -> None:
+        """The agents that may not ring the user, even with calls on."""
+        if not isinstance(profiles, list) or any(not isinstance(p, str) or events.profile_name(p) != p for p in profiles):
+            raise StoreError("bad_profiles", "`calls_off` is a list of agents' profiles.")
+        self._write_settings(calls_off=sorted(set(profiles))[:50])
+
     def set_telegram(self, keys: Any) -> dict[str, Any]:
         """Keeps the user's Telegram application keys, so each of their devices gets them without typing or scanning."""
         clean = telegram_keys(keys)
@@ -374,6 +401,79 @@ class Store:
 
     def set_calls(self, enabled: bool) -> None:
         self._write_settings(calls=bool(enabled))
+
+    def set_quiet(self, daily_limit: Any = None, quiet: Any = None, event_reminders: Any = None, zone: Any = None) -> None:
+        """The user's quiet hours, daily limit of unasked pushes, event reminders and time zone (None: unchanged)."""
+        changes: dict[str, Any] = {}
+        if daily_limit is not None:
+            if unasked.limit_of(daily_limit) != daily_limit:
+                raise StoreError("bad_limit", "The daily limit is one of 0, 3, 5, 10, 20.")
+            changes["daily_limit"] = daily_limit
+        if quiet is not None:
+            if quiet != [] and not unasked.quiet_of(quiet):
+                raise StoreError("bad_quiet", "Quiet hours are [\"HH:MM\", \"HH:MM\"], or [] for none.")
+            changes["quiet"] = unasked.quiet_of(quiet)
+        if event_reminders is not None:
+            changes["event_reminders"] = event_reminders is True
+        if zone is not None and unasked.zone_of(zone):
+            changes["zone"] = zone
+        if changes:
+            self._write_settings(**changes)
+
+    def count_call(self, when: float) -> int:
+        """One more call today (the user's day); how many there were with it."""
+        with _exclusive(self.folder):
+            settings = self.settings()
+            day = unasked._local(when, settings["zone"]).strftime("%Y-%m-%d")
+            count = (settings["calls_count"] if settings["calls_day"] == day else 0) + 1
+            _write_json(self.folder / SETTINGS, {**settings, "calls_day": day, "calls_count": count})
+        return count
+
+    def last_call(self, profile: str | None = None) -> dict[str, Any] | None:
+        """The newest call (of [profile] when given): {at, id, profile, answered?}."""
+        value = _read_json(self.folder / CALLS)
+        rows = [r for r in (value if isinstance(value, list) else []) if isinstance(r, dict)]
+        if profile is not None:
+            rows = [r for r in rows if r.get("profile") == profile]
+        return rows[-1] if rows else None
+
+    def call_answered(self, call_id: Any) -> bool:
+        """The user picked up this call (the phone or the PC says so): the next one may come sooner."""
+        if not isinstance(call_id, str) or not call_id or len(call_id) > 120:
+            return False
+        with _exclusive(self.folder):
+            value = _read_json(self.folder / CALLS)
+            rows = [r for r in (value if isinstance(value, list) else []) if isinstance(r, dict)]
+            hit = False
+            for r in rows:
+                if r.get("id") == call_id:
+                    r["answered"] = True
+                    hit = True
+            if hit:
+                _write_json(self.folder / CALLS, rows)
+        return hit
+
+    def note_seen(self, profile: str, session_id: str, when: float | None = None) -> None:
+        """A conversation read on one device (for the PC: GET /seen). The last 50, for a day."""
+        stamp = time.time() if when is None else when
+        with _exclusive(self.folder):
+            value = _read_json(self.folder / SEEN_FILE)
+            rows = [r for r in (value if isinstance(value, list) else []) if isinstance(r, dict) and stamp - float(r.get("at") or 0) < 86400]
+            rows.append({"at": stamp, "profile": events.profile_name(profile), "session_id": str(session_id)[:512]})
+            _write_json(self.folder / SEEN_FILE, rows[-50:])
+
+    def seen_after(self, after: float) -> list[dict[str, Any]]:
+        value = _read_json(self.folder / SEEN_FILE)
+        rows = [r for r in (value if isinstance(value, list) else []) if isinstance(r, dict)]
+        return [r for r in rows if float(r.get("at") or 0) > after]
+
+    def calls_today(self, when: float) -> int:
+        settings = self.settings()
+        return settings["calls_count"] if settings["calls_day"] == unasked._local(when, settings["zone"]).strftime("%Y-%m-%d") else 0
+
+    def set_ask_handoff(self, enabled: bool) -> None:
+        """Whether a bot asks the user before it hands work to another bot (handoffs.py)."""
+        self._write_settings(ask_handoff=bool(enabled))
 
     def note_call(self, when: float, call: dict[str, Any] | None = None) -> None:
         """A call rang: when (for the gap between two), and what it was (for the PC, which rings it too)."""

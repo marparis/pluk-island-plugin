@@ -27,10 +27,10 @@ _titles_lock = threading.Lock()
 TITLE_CACHE_S = 30.0
 
 HOOKS = ("pre_tool_call", "post_llm_call", "on_session_end", "pre_approval_request", "post_approval_response",
-         "on_human_input_request", "on_human_input_resolved", "subagent_start", "post_tool_call")
+         "on_human_input_request", "on_human_input_resolved", "subagent_start", "post_tool_call", "api_request_error")
 # Heard only to know that a turn runs in this process, so the plugin never restarts a service in the middle of one
 # (updater.py). A Hermes without them is fine: the hooks above say it too.
-ACTIVITY_HOOKS = ("on_session_start", "pre_llm_call")
+ACTIVITY_HOOKS = ("on_session_start", "pre_llm_call", "pre_api_request", "agent_loop_stopped")
 
 
 def _profile() -> str:
@@ -115,6 +115,9 @@ def _quiet(name: str, function: Any) -> Any:
             from . import updater
 
             updater.note_hook(name, kwargs.get("session_id"))
+            # any sign of life of a session cancels the "failed" its last failed model call would send (hooks.py)
+            if name != "api_request_error" and _hooks is not None:
+                _hooks.alive(kwargs.get("session_id"))
             if function is not None:
                 function(**kwargs)
         except Exception:  # noqa: BLE001
@@ -158,6 +161,13 @@ def register(ctx: Any) -> None:
         signin_key.ensure(Path(get_process_hermes_home()))
     except Exception:  # noqa: BLE001 - the notifications do not depend on it
         logger.warning("pluk_notify: the Dashboard's signing key was not checked")
+    # Turn notes the user never sees (turn_notes.py): "answer in short sentences" for a spoken message, kept out of it
+    try:
+        from . import turn_notes
+
+        turn_notes.register(ctx)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: turn notes were not registered")
     # Pulse, taken from Hermes Conduit (pulse/, pulse_hooks.py): off unless turned on in the apps
     from . import pulse_hooks
 
@@ -178,6 +188,13 @@ def register(ctx: Any) -> None:
         guard.register(ctx)
     except Exception:  # noqa: BLE001 - the notifications do not depend on it
         logger.warning("pluk_notify: the injection guard did not start", exc_info=True)
+    # Asking before a bot hands work to another (handoffs.py, off until the user turns it on in the app)
+    try:
+        from . import handoffs
+
+        handoffs.register(ctx)
+    except Exception:  # noqa: BLE001
+        logger.warning("pluk_notify: the hand-off question did not start", exc_info=True)
     from . import push_place
 
     def _at_computer() -> bool:
@@ -229,6 +246,35 @@ def register(ctx: Any) -> None:
         logger.info("pluk_notify: the update watch did not start", exc_info=True)
     _register_call_tool(ctx)
     _register_progress_tool(ctx)
+    # The user's task list (todos.py): the agent's pluk_todo tool, and the reminders the server sends at their time
+    try:
+        from . import todos
+
+        todos.register(ctx)
+        todos.start_watch(delivery.enqueue)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the task list did not start", exc_info=True)
+    # Goals with checkpoints (goals.py): the agent's pluk_goal tool
+    try:
+        from . import goals
+
+        goals.register(ctx)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the goals tool was not registered")
+    # A reminder before each calendar event, sent by the server (event_reminders.py): it reads nothing until turned on
+    try:
+        from . import event_reminders
+
+        event_reminders.start_watch(delivery.enqueue)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the event reminders did not start")
+    # The agent's few lines on the home screen (widget_note.py): its pluk_widget tool, a quiet push to the phones
+    try:
+        from . import widget_note
+
+        widget_note.register(ctx, delivery.enqueue)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the agent's note tool was not registered")
     try:
         # A scheduled job delivered to a Bot Chat just shows its report there, no turn (cron_bot_chat.py, after Conduit)
         from . import cron_bot_chat
@@ -339,6 +385,12 @@ def _unload() -> None:
 
     cron_bot_chat.uninstall()
     work_hooks.unload()
+    try:
+        from . import todos
+
+        todos.stop_watch()
+    except Exception:  # noqa: BLE001
+        pass
 
     if _hooks is not None:
         _hooks.unload()

@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from . import events, fcm, sealing
+from . import events, fcm, sealing, unasked
 from .store import Store, service_account
 
 logger = logging.getLogger(__name__)
@@ -25,8 +25,13 @@ logger = logging.getLogger(__name__)
 QUEUE_SIZE = 200
 RETRY_PAUSES_S = (2.0, 8.0)
 # How long Firebase keeps a message for a phone that is off. A request is worth nothing once Hermes gave up on it.
-TTL_S = {events.APPROVAL: 3600, events.QUESTION: 3600, events.RESOLVED: 3600, events.TEST: 300, events.PROGRESS: 120, events.ENDED: 600, events.CALL: 120}
+TTL_S = {events.APPROVAL: 3600, events.QUESTION: 3600, events.RESOLVED: 3600, events.TEST: 300, events.TODO: 3600, events.PROGRESS: 120, events.ENDED: 600, events.CALL: 120, events.SEEN: 3600}
 DEFAULT_TTL_S = 24 * 3600
+# An approval or a question lives as long as Hermes waits for it (approvals.timeout, 300 s by default; the clarify
+# timeout, 90 s by default), read as Hermes reads them: a phone that comes back later is not shown a dead request.
+# 0 or less: Hermes waits without end, so a day. A minute at the least. (The idea comes from Redde, goosehouse-llc/redde.)
+MIN_WAIT_TTL_S = 60
+UNLIMITED_WAIT_TTL_S = 24 * 3600
 
 _queue: "queue.Queue[dict[str, Any] | None]" = queue.Queue(maxsize=QUEUE_SIZE)
 _lock = threading.Lock()
@@ -64,7 +69,15 @@ def deliver(event: dict[str, Any], *, store: Store | None = None, sender: fcm.Se
         store.note_delivery(False, result["error"])
         return result
     high = event.get("type") not in events.QUIET_KINDS
-    ttl = TTL_S.get(str(event.get("type")), DEFAULT_TTL_S)
+    # what an agent sends of itself, in quiet hours or past the day's limit: it goes hushed (unasked.py)
+    if event.get("unasked"):
+        try:
+            if unasked.hushed(event, store.settings(), store.folder):
+                event = {**event, "hush": True}
+                high = False
+        except Exception:  # noqa: BLE001 - when it cannot tell, the push goes as it is
+            logger.debug("pluk_notify: could not count an unasked push", exc_info=True)
+    ttl = ttl_of(str(event.get("type")))
     for device_id, device in devices.items():
         if not events.wants(device.get("kinds"), event):
             result["skipped"] += 1
@@ -87,6 +100,45 @@ def deliver(event: dict[str, Any], *, store: Store | None = None, sender: fcm.Se
     if result["sent"] or result["failed"]:
         store.note_delivery(result["failed"] == 0, result["error"])
     return result
+
+
+def ttl_of(kind: str, config: dict[str, Any] | None = None) -> int:
+    """How long Firebase keeps an event of [kind] for a phone that is off."""
+    if kind in (events.APPROVAL, events.QUESTION):
+        wait = waits(config).get(kind)
+        if wait is not None:
+            return UNLIMITED_WAIT_TTL_S if wait <= 0 else max(MIN_WAIT_TTL_S, min(wait, UNLIMITED_WAIT_TTL_S))
+    return TTL_S.get(kind, DEFAULT_TTL_S)
+
+
+def waits(config: dict[str, Any] | None = None) -> dict[str, int]:
+    """How long Hermes waits for an approval and for a question's answer, from its config (none it cannot read)."""
+    if config is None:
+        try:
+            from hermes_cli.config import load_config
+
+            config = load_config() or {}
+        except Exception:  # noqa: BLE001 - outside Hermes: the fixed lifetimes
+            return {}
+    out: dict[str, int] = {}
+    approvals = config.get("approvals") if isinstance(config.get("approvals"), dict) else {}
+    try:
+        out[events.APPROVAL] = int(approvals.get("timeout", 300))
+    except (TypeError, ValueError):
+        out[events.APPROVAL] = 300
+    try:
+        from tools.clarify_gateway import resolve_clarify_timeout
+
+        out[events.QUESTION] = int(resolve_clarify_timeout(config))
+    except Exception:  # noqa: BLE001 - its rule, as tools/clarify_gateway.py writes it
+        raw = (config.get("clarify") or {}).get("timeout") if isinstance(config.get("clarify"), dict) else None
+        if raw is None:
+            raw = (config.get("agent") or {}).get("clarify_timeout", 90) if isinstance(config.get("agent"), dict) else 90
+        try:
+            out[events.QUESTION] = int(raw)
+        except (TypeError, ValueError):
+            out[events.QUESTION] = 90
+    return out
 
 
 def _send_with_retries(sender: fcm.Sender, account: dict[str, Any], token: str, data: dict[str, str], high: bool, ttl: int,

@@ -27,11 +27,22 @@ ENDED = "turn.ended"
 # Hermes rings the user (the agent used the pluk_call_user tool, and the user allowed calls).
 CALL = "call.requested"
 TEST = "test"
+# One of the user's tasks came to its time (todos.py): sent by the server itself, no model asked.
+TODO = "todo.due"
+# The agent's own to-do list tool (Hermes' todo_list; "todo" before): its result is the whole list each time.
+TODO_TOOLS = ("todo_list", "todo")
+# The agent's few lines on the home screen (widget_note.py): drawn by the phone's widget, never a notification.
+WIDGET = "widget.note"
+# A conversation was read on one device: its reply notification goes off the others (the idea comes from Redde).
+SEEN = "chat.seen"
+# The end of the user's quiet hours: one notification sums up what came hushed (unasked.py)
+RECAP = "quiet.recap"
+MAX_NOTE_LINES = 4
 
 # What a device may ask not to receive. Requests always go.
 OPTIONAL_KINDS = ("reply", "reply_telegram", "failure", "progress")
 # These never wake a sleeping phone: they are shown when it is awake anyway, and are worth nothing a moment later.
-QUIET_KINDS = (RESOLVED, PROGRESS, ENDED)
+QUIET_KINDS = (RESOLVED, PROGRESS, ENDED, WIDGET, SEEN)
 
 MAX_QUESTIONS = 8
 MAX_CHOICES = 8
@@ -85,6 +96,12 @@ def build(
     thread: str = "",
     place: str = "",
     root: str = "",
+    expires: int | None = None,
+    lines: list[str] | None = None,
+    until: int | None = None,
+    step: tuple[int, int, str] | None = None,
+    unasked: bool = False,
+    urgent: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     event: dict[str, Any] = {"id": identifier, "type": kind, "ts": int(now if now is not None else time.time()),
@@ -122,7 +139,45 @@ def build(
         event["questions"] = questions[:MAX_QUESTIONS]
     if tool and kind == PROGRESS:
         event["tool"] = clean(tool, 64)
+    # how far the agent's to-do list is ("3 of 6") and the item under way: the phone's live line (after Redde)
+    if step and kind == PROGRESS:
+        done, total, doing = step
+        if isinstance(done, int) and isinstance(total, int) and 0 <= done <= total and 0 < total <= 100:
+            event["done"], event["total"] = done, total
+            if doing:
+                event["doing"] = shown_clean(doing, 80)
+    # When Hermes stops waiting for this request (unix seconds): the phone takes it off by itself then
+    if isinstance(expires, int) and expires > 0 and kind in (APPROVAL, QUESTION):
+        event["expires"] = expires
+    # a reply the user did not ask for (Pulse's, a scheduled job's): quiet hours and the daily limit apply (unasked.py)
+    if unasked and kind == REPLY:
+        event["unasked"] = True
+        if urgent:
+            event["urgent"] = True
+    if kind == WIDGET:
+        if lines:
+            event["lines"] = [clean(x, 80) for x in lines if isinstance(x, str) and x.strip()][:MAX_NOTE_LINES]
+        if isinstance(until, int) and until > 0:
+            event["until"] = until
     return fit(event)
+
+
+def plan_progress(result: Any) -> tuple[int, int, str] | None:
+    """(done, total, the item under way) from a todo_list result ({"todos": [{content, status}]}); cancelled items
+    do not count. None when it is not such a list."""
+    try:
+        data = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        return None
+    todos = data.get("todos") if isinstance(data, dict) else None
+    if not isinstance(todos, list) or not todos:
+        return None
+    kept = [t for t in todos[:100] if isinstance(t, dict) and t.get("status") != "cancelled"]
+    if not kept:
+        return None
+    done = sum(1 for t in kept if t.get("status") == "completed")
+    doing = next((t.get("content") for t in kept if t.get("status") == "in_progress" and isinstance(t.get("content"), str)), "")
+    return done, len(kept), doing
 
 
 def fit(event: dict[str, Any], maximum: int = MAX_EVENT_BYTES) -> dict[str, Any]:
@@ -150,8 +205,8 @@ def fit(event: dict[str, Any], maximum: int = MAX_EVENT_BYTES) -> dict[str, Any]
 def wants(kinds: Any, event: dict[str, Any]) -> bool:
     """Whether a device whose settings are [kinds] receives [event]. Requests, their end and tests always go."""
     kind = event.get("type")
-    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL):
-        return True  # a call only exists when the user turned calls on: that was the choice
+    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP):
+        return True  # a reminder is one the user set: that was the choice  # a call only exists when the user turned calls on: that was the choice
     chosen = set(kinds) if isinstance(kinds, (list, tuple, set)) else set(OPTIONAL_KINDS)
     if kind == REPLY:
         if event.get("platform") == "telegram":
