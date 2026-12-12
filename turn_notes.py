@@ -35,6 +35,17 @@ NOTES = {
                "comme on parle, sans liste ni mise en forme.)"),
     "incognito": ("(Chat incognito : l'utilisateur ne veut pas que cet échange soit gardé. N'enregistre rien en mémoire ni "
                   "dans son profil, ne crée ni compétence ni tâche planifiée, et n'en parle pas ailleurs.)"),
+    # "Ask for a mini-app" in the Cockpit (deck renderer/mini-app-view.js, the idea comes from Telegram's Mini Apps): how
+    # to make the page the Cockpit opens in its sandboxed panel. Given to that one message only.
+    "mini_app": ("(L'utilisateur veut une mini-app PLUK pour cette demande : une petite page qu'il utilise dans le Cockpit. "
+                 "Écris UN seul fichier .html autonome de 512 Ko au plus, qui commence par "
+                 "<meta name=\"pluk-mini-app\" content=\"1\"> dans son <head>. Tout en ligne : CSS dans <style>, JavaScript "
+                 "dans <script>, images en data:. Aucune adresse externe, aucun réseau (fetch, XHR, WebSocket), aucun "
+                 "stockage, aucun formulaire envoyé ni lien : la page tourne isolée et tout cela est bloqué. Fond sombre, "
+                 "texte clair. Pour rendre un résultat, sur un clic de l'utilisateur, appelle "
+                 "parent.postMessage({pluk: \"send\", text: \"…\"}, \"*\") avec un texte de 4000 caractères au plus : il arrive "
+                 "dans la zone de message de l'utilisateur, qui le relit et l'envoie. Enregistre le fichier sur le serveur "
+                 "et donne-le dans ta réponse avec MEDIA:/chemin/absolu/du/fichier.html, avec une phrase sur ce qu'il fait.)"),
 }
 # The notes that may be left for a whole session, and for how long.
 SESSION_NOTES = {"incognito"}
