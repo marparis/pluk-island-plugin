@@ -244,6 +244,15 @@ def register(ctx: Any) -> None:
     logger = logging.getLogger(__name__)
 
     def pre_tool_call(**kwargs: Any) -> Optional[dict]:
+        # An incognito chat keeps nothing (incognito.py): checked first, whether the guard is on or not.
+        try:
+            from . import incognito
+
+            kept = incognito.before(kwargs.get("session_id"), kwargs.get("tool_name"))
+            if kept is not None:
+                return kept
+        except Exception:  # noqa: BLE001
+            pass
         try:
             return guard.before(kwargs.get("session_id"), kwargs.get("tool_name"), kwargs.get("args"),
                                 kwargs.get("conversation_id"))

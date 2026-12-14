@@ -90,7 +90,8 @@ def _prune(table: dict[str, Any], now: float) -> None:
     for key in [k for k, v in table.items() if not isinstance(v, dict) or now - float(v.get("at") or 0) > _ttl(k)]:
         table.pop(key, None)
     while len(table) > MAX_NOTES:
-        oldest = min(table, key=lambda k: float(table[k].get("at") or 0))
+        # a session's note (an incognito chat) goes last: it is what keeps that chat's tools blocked
+        oldest = min(table, key=lambda k: (k.startswith("session:"), float(table[k].get("at") or 0)))
         table.pop(oldest, None)
 
 
@@ -134,6 +135,17 @@ def _texts(entry: Any, ttl: int, stamp: float) -> list[str]:
         return []
     names = entry.get("notes") or [entry.get("note")]
     return [NOTES[n] for n in names if isinstance(n, str) and n in NOTES]
+
+
+def session_has(session_id: Any, note: str, folder: Optional[Path] = None, *, now: Optional[float] = None) -> bool:
+    """Whether session `session_id` carries note `note` (one of SESSION_NOTES) right now."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    stamp = time.time() if now is None else now
+    entry = _store(folder)._read(FILE, KEY).get("session:" + session_id)
+    if not isinstance(entry, dict) or stamp - float(entry.get("at") or 0) > SESSION_TTL_S:
+        return False
+    return note in (entry.get("notes") or [entry.get("note")])
 
 
 def note_for(text: Any, folder: Optional[Path] = None, *, now: Optional[float] = None, session_id: Any = None) -> Optional[str]:
