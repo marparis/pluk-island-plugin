@@ -37,12 +37,15 @@ WIDGET = "widget.note"
 SEEN = "chat.seen"
 # The end of the user's quiet hours: one notification sums up what came hushed (unasked.py)
 RECAP = "quiet.recap"
+# An agent asks the user a question to answer later (question_forms.py), and that form was answered or taken back.
+FORM = "form.asked"
+FORM_CLOSED = "form.closed"
 MAX_NOTE_LINES = 4
 
 # What a device may ask not to receive. Requests always go.
 OPTIONAL_KINDS = ("reply", "reply_telegram", "failure", "progress")
 # These never wake a sleeping phone: they are shown when it is awake anyway, and are worth nothing a moment later.
-QUIET_KINDS = (RESOLVED, PROGRESS, ENDED, WIDGET, SEEN)
+QUIET_KINDS = (RESOLVED, PROGRESS, ENDED, WIDGET, SEEN, FORM_CLOSED)
 
 MAX_QUESTIONS = 8
 MAX_CHOICES = 8
@@ -147,7 +150,7 @@ def build(
             if doing:
                 event["doing"] = shown_clean(doing, 80)
     # When Hermes stops waiting for this request (unix seconds): the phone takes it off by itself then
-    if isinstance(expires, int) and expires > 0 and kind in (APPROVAL, QUESTION):
+    if isinstance(expires, int) and expires > 0 and kind in (APPROVAL, QUESTION, FORM):
         event["expires"] = expires
     # a reply the user did not ask for (Pulse's, a scheduled job's): quiet hours and the daily limit apply (unasked.py)
     if unasked and kind == REPLY:
@@ -205,7 +208,7 @@ def fit(event: dict[str, Any], maximum: int = MAX_EVENT_BYTES) -> dict[str, Any]
 def wants(kinds: Any, event: dict[str, Any]) -> bool:
     """Whether a device whose settings are [kinds] receives [event]. Requests, their end and tests always go."""
     kind = event.get("type")
-    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP):
+    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP, FORM, FORM_CLOSED):
         return True  # a reminder is one the user set: that was the choice  # a call only exists when the user turned calls on: that was the choice
     chosen = set(kinds) if isinstance(kinds, (list, tuple, set)) else set(OPTIONAL_KINDS)
     if kind == REPLY:

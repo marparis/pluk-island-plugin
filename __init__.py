@@ -224,6 +224,13 @@ def register(ctx: Any) -> None:
             pulse_asks.register(ctx, is_child=lambda session_id: hooks._is_child(str(session_id or "")))
         except Exception:  # noqa: BLE001 - the notifications do not depend on it
             logger.warning("pluk_notify: the Add to Pulse tool was not registered", exc_info=True)
+    # Question forms (question_forms.py): an agent asks, the user answers later from the phone
+    try:
+        from . import question_forms
+
+        question_forms.register(ctx, delivery.enqueue)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the question form tool was not registered", exc_info=True)
     for name in HOOKS:
         try:
             ctx.register_hook(name, _quiet(name, getattr(_hooks, name)))

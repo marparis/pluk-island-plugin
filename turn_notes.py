@@ -46,6 +46,20 @@ NOTES = {
                  "parent.postMessage({pluk: \"send\", text: \"…\"}, \"*\") avec un texte de 4000 caractères au plus : il arrive "
                  "dans la zone de message de l'utilisateur, qui le relit et l'envoie. Enregistre le fichier sur le serveur "
                  "et donne-le dans ta réponse avec MEDIA:/chemin/absolu/du/fichier.html, avec une phrase sur ce qu'il fait.)"),
+    # "Ask for an explanation" / "Draw this" on the phone and in the Cockpit (the idea comes from Taby): an animated,
+    # spoken explanation the apps play themselves. Only data, never code (docs/EXPLICATIONS_FORMAT.md).
+    "explain": ("(L'utilisateur veut une explication animée PLUK : une petite vidéo dessinée et commentée que son app joue. "
+                "Écris UN seul fichier JSON de 256 Ko au plus dont le nom finit par .explain.json, de cette forme : "
+                "{\"pluk_explain\": 1, \"title\": \"…\", \"scenes\": [{\"caption\": \"légende courte\", \"say\": \"phrase lue à "
+                "voix haute\", \"seconds\": 5, \"shapes\": [{\"id\": \"ecran\", \"kind\": \"rect\", \"x\": 10, \"y\": 8, "
+                "\"w\": 80, \"h\": 40, \"color\": \"muted\", \"label\": \"Bureau\"}], \"focus\": \"ecran\"}]}. "
+                "De 3 à 12 scènes, une idée par scène, dans la langue de l'utilisateur. Le cadre fait 100 de large sur 56 de "
+                "haut ; kind vaut rect, circle, text, arrow ou line (arrow et line vont de x,y à x2,y2) ; color vaut accent, "
+                "ok, warn, danger, muted ou text. Une forme garde son id d'une scène à l'autre : si sa place change, elle "
+                "glisse ; si elle n'est plus listée, elle s'efface. Le label d'un rect ou d'un circle est écrit à côté, relié "
+                "par un trait ; focus entoure une forme. caption 200 caractères au plus, say 400, label 60. Rien d'autre : "
+                "ni code, ni image, ni adresse. Enregistre le fichier sur le serveur et donne-le dans ta réponse avec "
+                "MEDIA:/chemin/absolu/nom.explain.json, avec une phrase sur ce qu'il explique.)"),
 }
 # The notes that may be left for a whole session, and for how long.
 SESSION_NOTES = {"incognito"}
@@ -147,7 +161,21 @@ def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
         kept = keep_in_mind.context_for(kwargs.get("session_id"))
     except Exception:  # noqa: BLE001
         kept = ""
-    both = "\n\n".join(x for x in (note, kept) if x)
+    try:
+        # "where is the theme setting?": the apps' places, with their pluk://open links (app_places.py)
+        from . import app_places
+
+        places = app_places.context_for(kwargs.get("user_message"))
+    except Exception:  # noqa: BLE001
+        places = ""
+    try:
+        # the user's answers to this agent's question forms, new since its last turn here (question_forms.py)
+        from . import question_forms
+
+        answers = question_forms.context_for(kwargs.get("session_id"), kwargs.get("user_message"))
+    except Exception:  # noqa: BLE001
+        answers = ""
+    both = "\n\n".join(x for x in (note, kept, places, answers) if x)
     return {"context": both} if both else None
 
 

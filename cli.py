@@ -13,7 +13,8 @@ from . import delivery, events, sealing, store
 def register_cli(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="pluk_notify_action")
     commands.add_parser("status", help="Show what is set up, without revealing any secret")
-    commands.add_parser("test", help="Send a test notification to every paired device")
+    test = commands.add_parser("test", help="Send a test notification to every paired device")
+    test.add_argument("--call", action="store_true", help="Ring like a call instead (the call's own path on the phone)")
     commands.add_parser("devices", help="List the paired devices")
     forget = commands.add_parser("forget", help="Remove a paired device")
     forget.add_argument("device", help="The device's id, or the start of it (see `devices`)")
@@ -36,6 +37,8 @@ def status() -> dict[str, Any]:
         "firebase_config": store.firebase_config() is not None,
         "devices": len(current.devices()),
         "last_delivery": current.last_delivery(),
+        "last_call": _last_call(current),
+        "asked_calls": current.asked_calls(time.time()),
         "folder": str(store.data_dir()),
     }
 
@@ -55,6 +58,19 @@ def _version() -> str:
     return "0"
 
 
+def _last_call(current: store.Store) -> dict[str, Any] | None:
+    last = current.last_call()
+    if not last:
+        return None
+    return {"at": last.get("at"), "fcm": last.get("fcm"), "answered": bool(last.get("answered"))}
+
+
+def test_call_event() -> dict[str, Any]:
+    """A test call: the call's own kind, so the phone rings it on its call channel (no agent, no conversation)."""
+    return events.build(events.CALL, identifier=events.event_id("test-call", time.time()), title="PLUK Island",
+                        body="Test call: if the phone rings, calls work.")
+
+
 def test_event() -> dict[str, Any]:
     return events.build(events.TEST, identifier=events.event_id("test"), title="PLUK Island", body="Notifications work.")
 
@@ -65,7 +81,7 @@ def dispatch(args: argparse.Namespace) -> int:
         return _work(args)
     current = store.Store()
     if action == "test":
-        result = delivery.deliver(test_event())
+        result = delivery.deliver(test_call_event() if getattr(args, "call", False) else test_event())
         print(f"sent: {result['sent']}  removed (no longer registered): {result['gone']}  failed: {result['failed']}")
         if result["error"]:
             print(f"last error: {result['error']}")
@@ -129,6 +145,20 @@ def dispatch(args: argparse.Namespace) -> int:
     if last:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last.get("at") or 0)))
         print(f"last delivery: {'ok' if last.get('ok') else 'FAILED: ' + str(last.get('error', ''))} ({when})")
+    call = info["last_call"]
+    if call:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(call.get("at") or 0)))
+        fcm_said = call.get("fcm")
+        if not fcm_said:
+            words = "built, no answer from Google recorded (it rang before this was recorded, or it is still on its way)"
+        else:
+            words = f"Google accepted it for {fcm_said.get('sent', 0)} device(s), failed {fcm_said.get('failed', 0)}" + (
+                f" ({fcm_said.get('error')})" if fcm_said.get("error") else "")
+        print(f"last call: {when}, {words}" + (", picked up" if call.get("answered") else ""))
+    else:
+        print("last call: none has rung yet (an accepted pluk_call_user rings only when its turn ends)")
+    if info["asked_calls"]:
+        print(f"calls waiting for their turn to end: {info['asked_calls']}")
     return 0
 
 

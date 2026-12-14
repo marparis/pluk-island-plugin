@@ -25,6 +25,13 @@ from .store import Store
 
 logger = logging.getLogger(__name__)
 
+
+def _short(session_id: Any) -> str:
+    """A session in a log line: a short hash, never the id itself."""
+    import hashlib
+
+    return hashlib.sha256(str(session_id or "").encode("utf-8")).hexdigest()[:8]
+
 # How long a reply waits for Hermes to say how its turn ended before it goes anyway.
 READY_GRACE_S = 60.0
 # "The agent is at work" is told at most this often for one session: enough to follow, never a stream.
@@ -108,7 +115,6 @@ class Hooks:
         self._clarify_args: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._human: dict[str, tuple[float, str, str, str]] = {}  # session key -> (when, Hermes' id, session id, platform)
         self._progress: dict[str, float] = {}  # session id -> when "at work" was last told
-        self._calls: dict[str, str] = {}  # session id -> why the agent wants to ring the user, until its turn ends
         self._ready: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {}
         self._failing: dict[str, Any] = {}  # session id -> the timer of a failed model call, until a sign of life
         self._beats: dict[str, tuple[Any, str, str]] = {}  # session id -> (heartbeat timer, tool, platform) while at work
@@ -297,8 +303,8 @@ class Hooks:
     def _failed_quietly(self, session_id: str, turn_id: str, platform: str, profile: str, reason: str) -> None:
         with self._lock:
             self._failing.pop(session_id, None)
-            self._calls.pop(session_id, None)
             self._progress.pop(session_id, None)
+        self._forget_call(session_id)
         if turn_id:
             self._settle((session_id, turn_id), send=False)
         self._work_over(session_id, told_otherwise=True)
@@ -335,30 +341,42 @@ class Hooks:
         wait = gap - (self._clock() - settings["last_call_at"])
         if wait > 0:
             return {"ok": False, "error": "too_soon", "note": f"You rang the user moments ago. Put the news in your reply; you may call again in {int(wait) + 1} seconds."}
-        with self._lock:
-            self._calls[session] = why
-            while len(self._calls) > 100:
-                del self._calls[next(iter(self._calls))]
+        store.keep_asked_call(session, self._profile(), why, self._clock())
+        logger.info("pluk_notify: a call was asked (session %s); it rings when this turn ends", _short(session))
         return {"ok": True, "note": "The user's phone will ring when this turn ends. Finish the work and end with the result as your reply."}
 
     def _ring(self, session_id: str, platform: str) -> bool:
         """Rings for a call the turn asked for, now that it ended with an answer. True when it did."""
-        with self._lock:
-            why = self._calls.pop(session_id, None)
-        if not why:
-            return False
         store = self._store()
+        try:
+            asked = store.take_asked_call(session_id, self._clock())
+        except Exception:  # noqa: BLE001 - a store that can't be read rings nobody, the reply still goes
+            logger.warning("pluk_notify: the asked calls could not be read; the reply goes instead", exc_info=True)
+            return False
+        if not asked:
+            return False
+        why = str(asked.get("reason") or "")
+        # the agent that asked, even when another profile's copy of the plugin heard the turn's end
+        profile = str(asked.get("profile") or "") or self._profile()
         identifier = events.event_id("call", session_id, int(self._clock()))
         title = self._title(session_id)
         # kept for the PC too: the Island rings with its call screen (GET /calls)
         store.count_call(self._clock())
-        store.note_call(self._clock(), {"id": identifier, "profile": self._profile(), "session_id": session_id, "title": title,
+        store.note_call(self._clock(), {"id": identifier, "profile": profile, "session_id": session_id, "title": title,
                                         "reason": why})
+        logger.info("pluk_notify: the call rings now (event %s, session %s)", identifier[:16], _short(session_id))
         self._enqueue(events.build(
-            events.CALL, identifier=identifier, profile=self._profile(),
+            events.CALL, identifier=identifier, profile=profile,
             session_id=session_id, platform=platform, title=title, body=why,
         ))
         return True
+
+    def _forget_call(self, session_id: str) -> None:
+        """A turn that failed or was stopped rings nobody: its asked call goes, in every copy."""
+        try:
+            self._store().take_asked_call(session_id, self._clock())
+        except Exception:  # noqa: BLE001
+            pass
 
     def _at_work(self, session_id: str, tool: str) -> None:
         if not session_id or not tool or self._is_child(session_id):
@@ -695,8 +713,7 @@ class Hooks:
                 return
             self._work_over(session_id, told_otherwise=self._settle((session_id, turn_id), send=True))
             return
-        with self._lock:
-            self._calls.pop(session_id, None)  # a turn that failed or was stopped rings nobody
+        self._forget_call(session_id)  # a turn that failed or was stopped rings nobody
         self._settle((session_id, turn_id), send=False)
         if kwargs.get("interrupted") or not turn_id or platform in LOCAL_PLATFORMS or self._automation(platform):
             self._work_over(session_id, told_otherwise=False)

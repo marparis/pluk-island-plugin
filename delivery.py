@@ -183,6 +183,21 @@ def _start_locked() -> None:
     _worker.start()
 
 
+def _note_call(event: dict[str, Any], result: dict[str, Any]) -> None:
+    """A call's delivery, said in the log and kept for `status`: what Google accepted is not yet a phone that rang,
+    but a call that Google never got is found here. Never a token or the call's words."""
+    import json
+
+    size = len(json.dumps(event, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    logger.info("pluk_notify: call %s handed to Firebase: sent %d, failed %d, gone %d, skipped %d (%d bytes)%s",
+                str(event.get("id") or "")[:16], result["sent"], result["failed"], result["gone"], result["skipped"], size,
+                (": " + result["error"]) if result["error"] else "")
+    try:
+        Store().note_call_delivery(str(event.get("id") or ""), result)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _run() -> None:
     while True:
         event = _queue.get()
@@ -192,6 +207,8 @@ def _run() -> None:
             result = deliver(event)
             if result["failed"]:
                 logger.warning("pluk_notify: a notification was not delivered: %s", result["error"])
+            if event.get("type") == events.CALL:
+                _note_call(event, result)
         except Exception:  # noqa: BLE001 - the thread must outlive any one event
             logger.warning("pluk_notify: delivery failed", exc_info=True)
 

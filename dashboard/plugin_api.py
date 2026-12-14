@@ -42,6 +42,10 @@ them. Nothing new listens on the network.
     POST /todos     adds one: {text, due?: "YYYY-MM-DD[ HH:MM]", zone?}; an item with a time is reminded by push
     POST /todos/{id}  ticks, unticks, renames or moves one: {done?, text?, due?, zone?}
     DELETE /todos/{id}  removes one
+    GET  /forms     the agents' question forms (question_forms.py): ?session_id= for one conversation, ?status=
+    POST /forms/{id}/answer  the user's answer {answer_id, selected_options?, free_text?}; the same answer_id again is
+                    the same answer (idempotent), another answer to an answered form is refused (409), a closed form 410
+    POST /forms/{id}/opened  the form was shown on a phone (its history says so; nothing else changes)
     POST /turn-note  {digest, note}: a note from turn_notes.NOTES for the next message with that text, given to its
                      turn by pre_llm_call and never stored in it; or {session_id, note} for every turn of a session
                      (an incognito chat); {applied: false} when this Hermes has no such hook
@@ -83,7 +87,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms")})
 
 
 lib = _library()
@@ -300,7 +304,9 @@ async def post_test(request: Request, response: Response) -> Dict[str, Any]:
     device_id = body.get("device_id")
     if not isinstance(device_id, str) or device_id not in await asyncio.to_thread(lambda: lib.store.Store().devices()):
         raise HTTPException(status_code=404, detail="This device is not paired")
-    result = await asyncio.to_thread(lambda: lib.delivery.deliver(lib.cli.test_event(), only_device=device_id))
+    # {"call": true}: a test call, on the phone's call path (its call channel, its full screen)
+    event = lib.cli.test_call_event() if body.get("call") is True else lib.cli.test_event()
+    result = await asyncio.to_thread(lambda: lib.delivery.deliver(event, only_device=device_id))
     return {"ok": result["sent"] == 1, "error": result["error"]}
 
 
@@ -644,6 +650,47 @@ async def delete_todo(ident: str, response: Response) -> Dict[str, Any]:
     if not await asyncio.to_thread(lambda: lib.todos.remove(ident)):
         raise HTTPException(status_code=404, detail="no such item")
     return {"ok": True}
+
+
+def _form_error(error: Exception) -> HTTPException:
+    return HTTPException(status_code=getattr(error, "status", 400), detail=str(error))
+
+
+@router.get("/forms")
+async def get_forms(response: Response, session_id: str = Query(default=""), status: str = Query(default="")) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    try:
+        rows = await asyncio.to_thread(lambda: lib.question_forms.listed(session_id=session_id or None, status=status or None))
+    except lib.question_forms.FormError as error:
+        raise _form_error(error) from None
+    return {"ok": True, "forms": rows[-200:]}
+
+
+@router.post("/forms/{ident}/answer")
+async def post_form_answer(ident: str, request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        form, new = await asyncio.to_thread(lambda: lib.question_forms.answer(
+            ident, body.get("answer_id"), body.get("selected_options"), body.get("free_text"), user="dashboard"))
+    except lib.question_forms.FormError as error:
+        raise _form_error(error) from None
+    if new:
+        # its notification goes off the other phones
+        try:
+            lib.delivery.enqueue(lib.question_forms.closed_event(form))
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True, "form": form, "new": new}
+
+
+@router.post("/forms/{ident}/opened")
+async def post_form_opened(ident: str, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    return {"ok": True, "marked": await asyncio.to_thread(lambda: lib.question_forms.opened(ident))}
 
 
 @router.post("/turn-note")

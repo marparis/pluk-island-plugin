@@ -37,6 +37,12 @@ MUTES = "mutes.json"
 # The last calls Hermes made, for the PC to ring too (GET /calls): only these few, never the chats' words.
 CALLS = "calls.json"
 MAX_CALLS = 20
+# A call an agent asked for, waiting for the end of its turn. In the shared file, not in one copy's memory: a multiplex
+# gateway serves several profiles in one process, each with its own copy of the plugin, and the turn's end may reach
+# another copy than the tool did (before, the call was then forgotten and the turn ended with a plain reply).
+PENDING_CALLS = "calls_pending.json"
+PENDING_CALL_S = 2 * 3600
+MAX_PENDING_CALLS = 100
 MAX_MUTES = 500
 MAX_CRON_ACT = 500
 _JOB_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -485,6 +491,48 @@ class Store:
             rows = [r for r in (value if isinstance(value, list) else []) if isinstance(r, dict)]
             rows.append({"at": float(when), **{k: str(call.get(k) or "")[:300] for k in ("id", "profile", "session_id", "title", "reason")}})
             _write_json(self.folder / CALLS, rows[-MAX_CALLS:])
+
+    def note_call_delivery(self, call_id: Any, result: dict[str, Any]) -> None:
+        """What Google answered for a call (counts and the error's words, never a token): `status` shows it, to tell a
+        call that never left the server from one the phone did not ring."""
+        if not isinstance(call_id, str) or not call_id:
+            return
+        with contextlib.suppress(OSError):
+            with _exclusive(self.folder):
+                value = _read_json(self.folder / CALLS)
+                rows = [r for r in (value if isinstance(value, list) else []) if isinstance(r, dict)]
+                for r in rows:
+                    if r.get("id") == call_id:
+                        r["fcm"] = {k: int(result.get(k) or 0) for k in ("sent", "failed", "gone", "skipped")}
+                        r["fcm"]["error"] = events.clean(str(result.get("error") or ""), 200)
+                _write_json(self.folder / CALLS, rows)
+
+    def asked_calls(self, when: float) -> int:
+        """How many asked calls wait for their turn's end now."""
+        table = self._read(PENDING_CALLS, "calls")
+        return sum(1 for v in table.values() if isinstance(v, dict) and when - float(v.get("at") or 0) <= PENDING_CALL_S)
+
+    def keep_asked_call(self, session_id: str, profile: str, reason: str, when: float) -> None:
+        """pluk_call_user was accepted: the call waits for its turn's end, whichever copy of the plugin hears it."""
+        def change(table: dict[str, Any]) -> None:
+            for key in [k for k, v in table.items() if not isinstance(v, dict) or when - float(v.get("at") or 0) > PENDING_CALL_S]:
+                del table[key]
+            table[str(session_id)[:512]] = {"at": float(when), "profile": events.profile_name(profile), "reason": str(reason)[:300]}
+            for key in sorted(table, key=lambda k: table[k]["at"])[:-MAX_PENDING_CALLS]:
+                del table[key]
+
+        self._update(PENDING_CALLS, "calls", change)
+
+    def take_asked_call(self, session_id: str, when: float) -> dict[str, Any] | None:
+        """The call waiting for this session's turn, taken once (two copies hearing the same end ring once). None when
+        there is none, or when it waited too long (a turn that never ended)."""
+        def change(table: dict[str, Any]) -> dict[str, Any] | None:
+            call = table.pop(str(session_id)[:512], None)
+            if not isinstance(call, dict) or when - float(call.get("at") or 0) > PENDING_CALL_S:
+                return None
+            return call
+
+        return self._update(PENDING_CALLS, "calls", change)
 
     def calls_after(self, after: float) -> list[dict[str, Any]]:
         """The calls made after [after] (seconds since 1970), oldest first."""
