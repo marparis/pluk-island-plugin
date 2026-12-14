@@ -34,6 +34,15 @@ TOOL = "pluk_question_form"
 MODES = ("single_choice", "multiple_choice", "free_text", "single_choice_comment")
 CHOICE_MODES = ("single_choice", "multiple_choice", "single_choice_comment")
 STATUSES = ("pending", "answered", "expired", "cancelled")
+# Where an answer stands with the agent, apart from the form's own status (which stays "answered"):
+#   pending   - answered, not given to the agent yet;
+#   reserved  - given to the agent's turn under way (every model call of that turn gets it again);
+#   processed - that turn ended with a reply: the answer is history now, read with status or list, never "new" again.
+# A turn that fails or is stopped puts its answers back to pending, so nothing is lost.
+DELIVERY = ("pending", "reserved", "processed")
+LIST_DELIVERY = ("all", "unprocessed", "processed")
+# A turn that never said how it ended (a crash) gives its answers back after this long.
+RESERVED_FOR_S = 6 * 3600
 
 MAX_TITLE = 80
 MAX_QUESTION = 500
@@ -231,6 +240,10 @@ def shown(form: dict[str, Any], *, for_agent: bool = False) -> dict[str, Any]:
         }
     if form["status"] in ("expired", "cancelled"):
         out["closed_at"] = _iso(form.get("closed_at"))
+    if form["status"] == "answered":
+        out["delivery_status"] = delivery_of(form)["status"]
+        if delivery_of(form).get("processed_at"):
+            out["processed_at"] = _iso(delivery_of(form)["processed_at"])
     if not for_agent:
         out["opened"] = bool(form.get("opened_at"))
     return out
@@ -334,8 +347,10 @@ def answer(form_id: Any, answer_id: Any, selected: Any = None, text: Any = None,
         form["answer"] = {"id": answer_id, "selected": chosen, "text": words, "at": stamp, "user": user[:40]}
         form["status"] = "answered"
         form["closed_at"] = stamp
-        form["reported"] = False
+        form["delivery"] = {"status": "pending", "attempts": 0}
+        form.pop("reported", None)
         form.setdefault("history", []).append({"event": "question_form.submitted", "at": stamp})
+        logger.info("pluk_notify: question form %s answered (%s)", form_id, answer_id)
         return shown(form), True
 
     return _update(folder, put)
@@ -396,38 +411,77 @@ def get(form_id: Any, *, profile: Optional[str] = None, folder: Optional[Path] =
 
 
 def listed(*, profile: Optional[str] = None, session_id: Optional[str] = None, status: Optional[str] = None,
-           folder: Optional[Path] = None, now: Optional[float] = None, for_agent: bool = False) -> list[dict[str, Any]]:
+           delivery: Optional[str] = None, folder: Optional[Path] = None, now: Optional[float] = None,
+           for_agent: bool = False) -> list[dict[str, Any]]:
+    """The forms, oldest first. [delivery]: "unprocessed" keeps only answers the agent has not had yet, "processed"
+    only those it had, "all" (or None) everything."""
     stamp = time.time() if now is None else now
     if status is not None and status not in STATUSES:
         raise FormError("`status` must be " + ", ".join(STATUSES))
+    if delivery is not None and delivery not in LIST_DELIVERY:
+        raise FormError("`delivery` must be " + ", ".join(LIST_DELIVERY))
+
+    def wanted(form: dict[str, Any]) -> bool:
+        if delivery in (None, "all"):
+            return True
+        if form.get("status") != "answered":
+            return False
+        done = delivery_of(form)["status"] == "processed"
+        return done if delivery == "processed" else not done
 
     def read(table: dict[str, Any]) -> list[dict[str, Any]]:
         _prune(table, stamp)
         rows = [f for f in table.values() if isinstance(f, dict)
                 and (profile is None or f.get("profile") == profile)
                 and (session_id is None or f.get("session_id") == session_id)
-                and (status is None or f.get("status") == status)]
+                and (status is None or f.get("status") == status) and wanted(f)]
         rows.sort(key=lambda f: (f.get("created") or 0, (f.get("progress") or {}).get("current", 0)))
         return [shown(f, for_agent=for_agent) for f in rows]
 
     return _update(folder, read)
 
 
-def _turn_key(user_message: Any) -> str:
+def _turn_key(user_message: Any, turn_id: Any = None) -> str:
+    """The turn, by Hermes' own turn id. Only an older Hermes without it falls back to the message's text, and a message
+    without text (a picture, a file) then gets a key of its own, so it can never pass for an earlier turn."""
     import hashlib
 
+    if isinstance(turn_id, str) and turn_id.strip():
+        return "t:" + turn_id.strip()[:128]
     text = user_message if isinstance(user_message, str) else ""
-    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:24]
+    if not text.strip():
+        import uuid
+
+        return "u:" + uuid.uuid4().hex
+    return "m:" + hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:24]
 
 
-def take_unreported(session_id: Any, user_message: Any = None, *, folder: Optional[Path] = None,
+def delivery_of(form: dict[str, Any]) -> dict[str, Any]:
+    """Where the form's answer stands with the agent. An answer kept by an older plugin (a "reported" mark, no
+    "delivery") is moved over once: told already means processed, never told means pending."""
+    found = form.get("delivery")
+    if isinstance(found, dict) and found.get("status") in DELIVERY:
+        return found
+    told = form.pop("reported", None)
+    if told:
+        at = form.get("reported_at") or (form.get("answer") or {}).get("at")
+        made = {"status": "processed", "processed_at": at, "processed_by": "before-0.7.3", "attempts": 1}
+    else:
+        made = {"status": "pending", "attempts": 0}
+    form.pop("reported_at", None)
+    form["delivery"] = made
+    return made
+
+
+def take_unreported(session_id: Any, user_message: Any = None, *, turn_id: Any = None, folder: Optional[Path] = None,
                     now: Optional[float] = None) -> list[dict[str, Any]]:
-    """The answers of this conversation the agent was not told yet, marked told for this turn under the lock. The
-    turn is known by its user message: every model call of the same turn gets them again, a later turn does not."""
+    """The answers of this conversation the agent has not had yet, reserved for this turn under the plugin's lock: two
+    calls at once can't both take one. The same turn gets them again (each model call of a turn); another turn does
+    not, until this one ends badly (release) or never says how it ended (RESERVED_FOR_S)."""
     if not isinstance(session_id, str) or not _SESSION.match(session_id):
         return []
     stamp = time.time() if now is None else now
-    turn = _turn_key(user_message)
+    turn = _turn_key(user_message, turn_id)
 
     def take(table: dict[str, Any]) -> list[dict[str, Any]]:
         _prune(table, stamp)
@@ -435,30 +489,71 @@ def take_unreported(session_id: Any, user_message: Any = None, *, folder: Option
         for form in sorted(table.values(), key=lambda f: f.get("created") or 0):
             if not isinstance(form, dict) or form.get("session_id") != session_id or form.get("status") != "answered":
                 continue
-            told = form.get("reported")
-            if told is False or told is None or (told == turn and stamp - float(form.get("reported_at") or 0) < 3600):
-                if len(out) >= MAX_REPORTED_IN_TURN:
-                    break
-                if told != turn:
-                    form["reported"] = turn
-                    form["reported_at"] = stamp
-                    form.setdefault("history", []).append({"event": "question_form.read_by_agent", "at": stamp})
-                out.append(shown(form, for_agent=True))
+            state = delivery_of(form)
+            if state["status"] == "processed":
+                continue
+            if state["status"] == "reserved" and state.get("turn") != turn \
+                    and stamp - float(state.get("reserved_at") or 0) < RESERVED_FOR_S:
+                continue  # another turn has it right now
+            if len(out) >= MAX_REPORTED_IN_TURN:
+                break
+            if not (state["status"] == "reserved" and state.get("turn") == turn):
+                state.update(status="reserved", turn=turn, reserved_at=stamp, attempts=int(state.get("attempts") or 0) + 1)
+                form.setdefault("history", []).append({"event": "question_form.given_to_agent", "at": stamp})
+                logger.info("pluk_notify: question form %s given to the agent (attempt %s)", form["id"], state["attempts"])
+            out.append(shown(form, for_agent=True))
         return out
 
     return _update(folder, take)
 
 
-def context_for(session_id: Any, user_message: Any = None, *, folder: Optional[Path] = None, now: Optional[float] = None) -> str:
-    """The note given to the agent's next turn in this conversation: the new answers to its forms."""
+def turn_ended(session_id: Any, turn_id: Any, answered: bool, *, folder: Optional[Path] = None,
+               now: Optional[float] = None) -> int:
+    """The turn that had answers ended: with a reply, they are processed (history from now on); failed or stopped,
+    they go back to pending for the next turn. Only that turn's own reservations change. Returns how many changed."""
+    if not isinstance(session_id, str) or not _SESSION.match(session_id) or not isinstance(turn_id, str) or not turn_id.strip():
+        return 0
+    stamp = time.time() if now is None else now
+    turn = _turn_key(None, turn_id)
+
+    def settle(table: dict[str, Any]) -> int:
+        changed = 0
+        for form in table.values():
+            if not isinstance(form, dict) or form.get("session_id") != session_id or form.get("status") != "answered":
+                continue
+            state = delivery_of(form)
+            if state["status"] != "reserved" or state.get("turn") != turn:
+                continue
+            if answered:
+                state.update(status="processed", processed_at=stamp, processed_by=turn)
+                state.pop("last_error", None)
+                form.setdefault("history", []).append({"event": "question_form.processed", "at": stamp})
+                logger.info("pluk_notify: question form %s processed", form["id"])
+            else:
+                state.update(status="pending", last_error="the turn did not end with a reply")
+                form.setdefault("history", []).append({"event": "question_form.delivery_failed", "at": stamp})
+                logger.info("pluk_notify: question form %s goes back to pending (the turn failed)", form["id"])
+            state.pop("turn", None)
+            state.pop("reserved_at", None)
+            changed += 1
+        return changed
+
+    return _update(folder, settle)
+
+
+def context_for(session_id: Any, user_message: Any = None, *, turn_id: Any = None, folder: Optional[Path] = None,
+                now: Optional[float] = None) -> str:
+    """The note given to the agent's next turn in this conversation: the new answers to its forms, once."""
     try:
-        answers = take_unreported(session_id, user_message, folder=folder, now=now)
+        answers = take_unreported(session_id, user_message, turn_id=turn_id, folder=folder, now=now)
     except Exception:  # noqa: BLE001 - a store that can't be read gives nothing
         logger.debug("pluk_notify: question form answers could not be read", exc_info=True)
         return ""
     if not answers:
         return ""
-    lines = ["(L'utilisateur a répondu à tes formulaires PLUK depuis son téléphone. Intègre ces réponses à ton travail :"]
+    lines = ["(Nouvelles réponses de l'utilisateur à tes formulaires PLUK, données une seule fois : si tu revois ce "
+             "message plus haut dans la conversation, c'est l'historique, pas une nouvelle réponse. Intègre-les à ton "
+             "travail ; action=status les relit quand tu veux :"]
     for f in answers:
         a = f.get("answer") or {}
         step = f" [{f['progress']['current']}/{f['progress']['total']}]" if f.get("progress") else ""
@@ -504,9 +599,10 @@ DESCRIPTION = (
     "choices, their own words, or one choice with an optional comment. Use it when a decision is the user's and can wait "
     "(a story choice, a design choice, an option between plans), not when you need the answer to go on right now (then "
     "just ask in your reply). action=send sends one form to this conversation and returns its id at once: do not wait for "
-    "the answer. The user's answers are given to you at your next turn in this conversation; action=status reads one "
-    "form by id, action=list the forms of this conversation (with their answers), action=cancel takes back a form not "
-    "answered yet. For a series of questions, send each with progress_current and progress_total (1/8, 2/8…). Keep the "
+    "the answer. Each answer is given to you once, at your next turn in this conversation; after that it is history "
+    "(delivery_status processed). action=status reads one form by id at any time, action=list the forms of this "
+    "conversation with their answers (delivery=unprocessed for the answers you have not had yet), action=cancel takes "
+    "back a form not answered yet. For a series of questions, send each with progress_current and progress_total (1/8, 2/8…). Keep the "
     "question short and clear; never put a password, key or token in a form. PLUK keeps only the question and the "
     "answer: record what the answer decides in your own place (notes, files), as you always do."
 )
@@ -535,6 +631,8 @@ SCHEMA: dict[str, Any] = {
             "expires_at": {"type": "string", "description": "Optional ISO date-time after which the form can no longer be answered (send)."},
             "id": {"type": "string", "description": "The form's id (status, cancel)."},
             "status": {"type": "string", "enum": list(STATUSES), "description": "Only forms in this state (list)."},
+            "delivery": {"type": "string", "enum": list(LIST_DELIVERY),
+                         "description": "Answers you have not had yet (unprocessed), had already (processed), or all (list; all when left out)."},
         },
         "required": ["action"],
     },
@@ -568,7 +666,8 @@ def handler(args: Any, *, profile: str, session_id: Any = None, enqueue: Optiona
             return json.dumps({"ok": True, "form": _for_agent(get(args.get("id"), profile=profile, folder=folder, now=now, for_agent=True))},
                               ensure_ascii=False)
         if action == "list":
-            rows = listed(profile=profile, session_id=session or None, status=args.get("status") or None, folder=folder, now=now, for_agent=True)
+            rows = listed(profile=profile, session_id=session or None, status=args.get("status") or None,
+                          delivery=args.get("delivery") or None, folder=folder, now=now, for_agent=True)
             return json.dumps({"ok": True, "forms": [_for_agent(f) for f in rows[-50:]]}, ensure_ascii=False)
         if action == "cancel":
             form = cancel(args.get("id"), profile, folder=folder, now=now)
@@ -596,7 +695,7 @@ def _note(form_id: str, event: str, folder: Optional[Path], now: Optional[float]
 
 def _for_agent(form: dict[str, Any]) -> dict[str, Any]:
     """What the agent needs of a form: its state and the answer; nothing else of the app's."""
-    out = {k: form[k] for k in ("id", "title", "question", "response_mode", "status", "created_at", "expires_at", "progress", "answer", "closed_at") if k in form and form[k] is not None}
+    out = {k: form[k] for k in ("id", "title", "question", "response_mode", "status", "delivery_status", "processed_at", "created_at", "expires_at", "progress", "answer", "closed_at") if k in form and form[k] is not None}
     if "options" in form:
         out["options"] = form["options"]
     return out

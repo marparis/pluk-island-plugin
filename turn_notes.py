@@ -184,11 +184,35 @@ def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
         # the user's answers to this agent's question forms, new since its last turn here (question_forms.py)
         from . import question_forms
 
-        answers = question_forms.context_for(kwargs.get("session_id"), kwargs.get("user_message"))
+        answers = question_forms.context_for(kwargs.get("session_id"), kwargs.get("user_message"),
+                                             turn_id=kwargs.get("turn_id"))
     except Exception:  # noqa: BLE001
         answers = ""
     both = "\n\n".join(x for x in (note, kept, places, answers) if x)
     return {"context": both} if both else None
+
+
+def post_llm_call(**kwargs: Any) -> None:
+    """The turn replied: the form answers it was given are processed (question_forms.py)."""
+    try:
+        from . import question_forms
+
+        question_forms.turn_ended(kwargs.get("session_id"), kwargs.get("turn_id"), True)
+    except Exception:  # noqa: BLE001
+        logger.debug("pluk_notify: question form answers could not be settled", exc_info=True)
+
+
+def on_session_end(**kwargs: Any) -> None:
+    """A turn that failed or was stopped gives its form answers back for the next turn; one that replied had them
+    processed by post_llm_call already."""
+    try:
+        from . import question_forms
+
+        replied = (not kwargs.get("interrupted") and kwargs.get("failed") is not True
+                   and (bool(kwargs.get("completed")) or kwargs.get("failed") is False))
+        question_forms.turn_ended(kwargs.get("session_id"), kwargs.get("turn_id"), replied)
+    except Exception:  # noqa: BLE001
+        logger.debug("pluk_notify: question form answers could not be settled", exc_info=True)
 
 
 def register(ctx: Any) -> bool:
@@ -196,7 +220,13 @@ def register(ctx: Any) -> bool:
     try:
         ctx.register_hook("pre_llm_call", pre_llm_call)
         hooked = True
-        return True
     except Exception:  # noqa: BLE001 - an older Hermes without this hook: the apps keep adding the line themselves
         logger.info("pluk_notify: this Hermes has no pre_llm_call hook for turn notes")
         return False
+    # A form answer given to a turn is settled when the turn ends (question_forms.turn_ended).
+    for name, function in (("post_llm_call", post_llm_call), ("on_session_end", on_session_end)):
+        try:
+            ctx.register_hook(name, function)
+        except Exception:  # noqa: BLE001 - then a reservation runs out after RESERVED_FOR_S
+            logger.info("pluk_notify: this Hermes has no %s hook for question forms", name)
+    return True
