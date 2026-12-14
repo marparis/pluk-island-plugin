@@ -251,6 +251,13 @@ def register(ctx: Any) -> None:
         updater.start_watch()
     except Exception:  # noqa: BLE001 - the notifications do not depend on the plugin updating itself
         logger.info("pluk_notify: the update watch did not start", exc_info=True)
+    try:
+        # Answers keep going when the app leaves the screen: Hermes' own setting, set once (reply_grace.py).
+        from . import reply_grace
+
+        reply_grace.start()
+    except Exception:  # noqa: BLE001
+        logger.info("pluk_notify: the answers' grace was not checked", exc_info=True)
     _register_call_tool(ctx)
     _register_progress_tool(ctx)
     # The user's task list (todos.py): the agent's pluk_todo tool, and the reminders the server sends at their time

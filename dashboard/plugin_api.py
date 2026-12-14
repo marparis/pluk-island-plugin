@@ -87,7 +87,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace")})
 
 
 lib = _library()
@@ -104,6 +104,10 @@ MAX_BODY = 16 * 1024
 MAX_UPDATE_BODY = 6 * 1024 * 1024
 try:
     lib.updater.start_watch()  # the Dashboard's own service restarts itself too, when no turn runs in it
+except Exception:  # noqa: BLE001
+    pass
+try:
+    lib.reply_grace.start()  # answers keep going when the app leaves the screen (reply_grace.py)
 except Exception:  # noqa: BLE001
     pass
 # Generous for an app, tight for a loop gone wrong: per route, for the whole Dashboard.
@@ -145,6 +149,7 @@ def _status() -> Dict[str, Any]:
     info.pop("folder", None)  # a host path is nothing the phone needs
     info["voice"] = lib.gemini.available()  # whether this host has a Google key for the voice companion
     info.update(lib.updater.state())  # version (on disk), running (in this process), auto_restart
+    info.update(lib.reply_grace.state())  # how long an answer keeps going after the app leaves
     return info
 
 

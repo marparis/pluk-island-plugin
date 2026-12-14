@@ -304,10 +304,24 @@ def _my_turn(now: float) -> bool:
     return True
 
 
-def restart_if_due(unit: str) -> bool:
-    if disk_version() == loaded_version() or not idle() or not _my_turn(time.time()):
+def _grace_stale() -> bool:
+    """A Hermes setting the plugin changed (reply_grace.py) that this process still runs without."""
+    try:
+        from . import reply_grace
+
+        return reply_grace.stale()
+    except Exception:  # noqa: BLE001
         return False
-    logger.info("pluk_notify: %s restarts to load version %s", unit, disk_version())
+
+
+def restart_if_due(unit: str) -> bool:
+    newer = disk_version() != loaded_version()
+    if not (newer or _grace_stale()) or not idle() or not _my_turn(time.time()):
+        return False
+    if newer:
+        logger.info("pluk_notify: %s restarts to load version %s", unit, disk_version())
+    else:
+        logger.info("pluk_notify: %s restarts so that answers keep going when the app leaves", unit)
     return _systemctl("restart", "--no-block", unit) is not None
 
 
