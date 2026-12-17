@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 QUEUE_SIZE = 200
 RETRY_PAUSES_S = (2.0, 8.0)
 # How long Firebase keeps a message for a phone that is off. A request is worth nothing once Hermes gave up on it.
-TTL_S = {events.APPROVAL: 3600, events.QUESTION: 3600, events.RESOLVED: 3600, events.TEST: 300, events.TODO: 3600, events.PROGRESS: 120, events.ENDED: 600, events.CALL: 120, events.SEEN: 3600}
+TTL_S = {events.APPROVAL: 3600, events.QUESTION: 3600, events.RESOLVED: 3600, events.TEST: 300, events.TODO: 3600, events.PROGRESS: 120, events.ENDED: 600, events.CALL: 120, events.SEEN: 3600, events.PHONE_ASK: 900}
 DEFAULT_TTL_S = 24 * 3600
 # An approval or a question lives as long as Hermes waits for it (approvals.timeout, 300 s by default; the clarify
 # timeout, 90 s by default), read as Hermes reads them: a phone that comes back later is not shown a dead request.

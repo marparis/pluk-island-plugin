@@ -62,6 +62,14 @@ FAILED_RATE_LIMITED_AFTER_S = 660.0
 AUTOMATION_SOURCES = frozenset({"tool", "oneshot", "kanban"})
 # The user is at that very terminal: a push would only repeat what the screen shows.
 LOCAL_PLATFORMS = frozenset({"cli"})
+# A password or a secret asked at the terminal is answered there: the user is at it.
+SECRET_LOCAL_PLATFORMS = frozenset({"cli", "tui"})
+# What Hermes asks the user to type, by the name it gives the wait (on_human_input_request's kind, or the gateway's
+# prompt kind in on_session_prompt), and the word the app knows it by (events.SECRET_NEEDS).
+SECRET_KINDS = {"sudo": "sudo", "secret": "secret", "vault.unlock_prompt": "unlock", "vault.code": "code",
+                "vault.save_login": "login"}
+# Hermes may name one wait in both hooks: the second within this time is the same one.
+SECRET_TWIN_S = 30.0
 
 
 def _text(value: Any) -> str:
@@ -114,7 +122,10 @@ class Hooks:
         self._children: dict[str, None] = {}
         self._clarify_args: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self._human: dict[str, tuple[float, str, str, str]] = {}  # session key -> (when, Hermes' id, session id, platform)
+        self._secrets: dict[tuple[str, str], float] = {}  # (session, what is asked) -> when it was told
         self._progress: dict[str, float] = {}  # session id -> when "at work" was last told
+        self._since: dict[str, float] = {}  # session id -> when its turn was first told "at work"
+        self._asking: dict[str, tuple[str, str, str]] = {}  # session id -> (what it waits for, its words, request id)
         self._ready: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {}
         self._failing: dict[str, Any] = {}  # session id -> the timer of a failed model call, until a sign of life
         self._beats: dict[str, tuple[Any, str, str]] = {}  # session id -> (heartbeat timer, tool, platform) while at work
@@ -304,6 +315,7 @@ class Hooks:
         with self._lock:
             self._failing.pop(session_id, None)
             self._progress.pop(session_id, None)
+            self._since.pop(session_id, None)
         self._forget_call(session_id)
         if turn_id:
             self._settle((session_id, turn_id), send=False)
@@ -388,8 +400,11 @@ class Hooks:
                 return
             self._progress.pop(session_id, None)
             self._progress[session_id] = now
+            self._since.setdefault(session_id, now)
             while len(self._progress) > 500:
                 del self._progress[next(iter(self._progress))]
+            while len(self._since) > 500:
+                del self._since[next(iter(self._since))]
         platform = self._ambient_platform()
         if platform in LOCAL_PLATFORMS or self._automation(platform) or self._scheduled(platform):
             return
@@ -399,10 +414,13 @@ class Hooks:
     def _tell_at_work(self, session_id: str, tool: str, platform: str, now: float) -> None:
         with self._lock:
             plan = self._plans.get(session_id)
+            since = self._since.get(session_id, now)
+            asking = self._asking.get(session_id)
         self._enqueue(events.build(
-            events.PROGRESS, identifier=events.event_id("progress", session_id, int(now)), profile=self._profile(),
-            session_id=session_id, platform=platform, title=self._title(session_id), tool=tool,
-            step=plan,
+            # a wait that begins or ends in the same second as the last news is news of its own
+            events.PROGRESS, identifier=events.event_id("progress", session_id, int(now), asking[2] if asking else ""),
+            profile=self._profile(), session_id=session_id, platform=platform, title=self._title(session_id), tool=tool,
+            step=plan, since=int(since), asks=asking[0] if asking else "", body=asking[1] if asking else "",
         ))
 
     def _beat(self, session_id: str, tool: str, platform: str) -> None:
@@ -446,6 +464,8 @@ class Hooks:
         self._stop_beat(session_id)
         with self._lock:
             was_told = self._progress.pop(session_id, None) is not None
+            self._since.pop(session_id, None)
+            self._asking.pop(session_id, None)
             self._plans.pop(session_id, None)
         if was_told and not told_otherwise:
             self._enqueue(events.build(
@@ -472,6 +492,10 @@ class Hooks:
                 while len(self._human) > 200:
                     del self._human[next(iter(self._human))]
             return
+        if kind in ("sudo", "secret"):
+            if platform not in SECRET_LOCAL_PLATFORMS:
+                self._secret_needed(SECRET_KINDS[kind], human_id, session_id, session_key, platform, kwargs.get("prompt"))
+            return
         if kind != "clarify" or platform in LOCAL_PLATFORMS:
             return
         with self._lock:
@@ -494,8 +518,61 @@ class Hooks:
             session_key=session_key, platform=platform, title=title, body=body, request_id=human_id, questions=questions,
             expires=self._expires(events.QUESTION),
         ))
+        self._live_asks(session_id, "question", body, human_id)
         if wait:
             self._work.wait_pushed(session_id or session_key)
+
+    def on_session_prompt(self, **kwargs: Any) -> None:
+        """The gateway opened a prompt the user answers (a newer Hermes): only the secrets other hooks do not tell,
+        a password manager's unlock, a one-time code, a login to save, and a secret. Approvals, questions and sudo
+        come through on_human_input_request."""
+        kind = _text(kwargs.get("kind"))
+        prompt_id = _text(kwargs.get("prompt_id"))
+        if kind not in SECRET_KINDS or kind == "sudo" or not prompt_id:
+            return
+        params = kwargs.get("params") if isinstance(kwargs.get("params"), dict) else {}
+        session_id = _text(kwargs.get("session_id"))
+        platform = _text(kwargs.get("platform"))
+        if platform in SECRET_LOCAL_PLATFORMS:
+            return
+        what = ""
+        if kind == "secret":
+            what = _text(params.get("prompt")) or _text(params.get("env_var"))
+        elif kind == "vault.unlock_prompt":
+            what = _text(params.get("display_name")) or _text(params.get("backend"))
+        else:
+            what = _text(params.get("site")) or _text(params.get("origin"))
+        self._secret_needed(SECRET_KINDS[kind], prompt_id, session_id, _text(kwargs.get("session_key")), platform, what)
+
+    def on_session_prompt_settled(self, **kwargs: Any) -> None:
+        prompt_id = _text(kwargs.get("prompt_id"))
+        if prompt_id:
+            self._resolved(self._store().resolve_waiting(human_id=prompt_id))
+
+    def _secret_needed(self, need: str, human_id: str, session_id: str, session_key: str, platform: str, what: Any) -> None:
+        """Tells the phone the agent waits for something only the user may type. The notification says what (the
+        command sudo is for, the secret's name, the site) and opens the chat, where the app asks for it masked."""
+        twin = (session_id or session_key, need)
+        now = self._clock()
+        with self._lock:
+            last = self._secrets.get(twin)
+            self._secrets[twin] = now
+            while len(self._secrets) > 200:
+                del self._secrets[next(iter(self._secrets))]
+        if last is not None and now - last <= SECRET_TWIN_S:
+            return
+        profile = self._profile()
+        title = self._title(session_id or session_key)
+        body = events.shown_clean(what, 300)
+        self._store().note_waiting({
+            "id": human_id, "human_id": human_id, "kind": "secret", "need": need, "profile": profile,
+            "session_id": session_id, "session_key": session_key, "platform": platform, "title": title, "description": body,
+        })
+        self._enqueue(events.build(
+            events.SECRET, identifier=events.event_id("secret", human_id), profile=profile, session_id=session_id,
+            session_key=session_key, platform=platform, title=title, body=body, request_id=human_id, need=need,
+        ))
+        self._live_asks(session_id, "secret", "", human_id)
 
     def pre_approval_request(self, **kwargs: Any) -> None:
         # "smart" is Hermes' own model deciding: nobody is asked. A coalesced request waits on one already shown.
@@ -531,6 +608,7 @@ class Hooks:
             session_key=session_key, platform=platform, title=title, body=description, command=command, request_id=entry_id,
             expires=self._expires(events.APPROVAL),
         ))
+        self._live_asks(session_id, "approval", description or command, entry_id)
         if wait:
             self._work.wait_pushed(session_id or session_key)
 
@@ -563,6 +641,35 @@ class Hooks:
             return None
         return int(self._clock()) + wait if isinstance(wait, int) and wait > 0 else None
 
+    def _live_asks(self, session_id: str, asks: str, words: str, request_id: str) -> None:
+        """The agent of a turn told "at work" now waits on the user: its live line says so at once, with what it asks
+        (after Nous' Hermes Mobile), until the wait ends. A secret is named by its kind only."""
+        if not session_id:
+            return
+        with self._lock:
+            if session_id not in self._progress:
+                return
+            self._asking[session_id] = (asks, words, request_id)
+            while len(self._asking) > 200:
+                del self._asking[next(iter(self._asking))]
+            held = self._beats.get(session_id)
+        tool, platform = (held[1], held[2]) if held is not None else ("", self._ambient_platform())
+        self._tell_at_work(session_id, tool, platform, self._clock())
+
+    def _answered(self, entry: dict[str, Any]) -> None:
+        """A wait ended: the live line of its turn goes back to what the agent does."""
+        session_id = _text(entry.get("session_id"))
+        with self._lock:
+            asking = self._asking.get(session_id)
+            if asking is None or asking[2] != _text(entry.get("id")):
+                return
+            del self._asking[session_id]
+            told = session_id in self._progress
+            held = self._beats.get(session_id)
+        if told:
+            tool, platform = (held[1], held[2]) if held is not None else ("", self._ambient_platform())
+            self._tell_at_work(session_id, tool, platform, self._clock())
+
     def _resolved(self, entry: dict[str, Any] | None) -> None:
         if not entry:
             return
@@ -571,6 +678,7 @@ class Hooks:
             events.RESOLVED, identifier=events.event_id("resolved", entry.get("id")), profile=_text(entry.get("profile")),
             session_id=_text(entry.get("session_id")), request_id=_text(entry.get("id")),
         ))
+        self._answered(entry)
 
     # ------------------------------------------------------------ a turn's reply, or its failure
 
@@ -694,6 +802,7 @@ class Hooks:
             self._settle((session_id, turn_id), send=answered)
             with self._lock:
                 self._progress.pop(session_id, None)
+                self._since.pop(session_id, None)
             self._gate.turn_ended(session_id, turn_id)
             return
         if self._work is not None and self._work.turn_finished(session_id, kwargs):
@@ -701,6 +810,7 @@ class Hooks:
             self._settle((session_id, turn_id), send=False)
             with self._lock:
                 self._progress.pop(session_id, None)
+                self._since.pop(session_id, None)
             return
         # A turn that hit its step limit still answered: its reply goes out, not a failure (Conduit's rule).
         answered = (not kwargs.get("interrupted") and kwargs.get("failed") is not True

@@ -40,6 +40,15 @@ RECAP = "quiet.recap"
 # An agent asks the user a question to answer later (question_forms.py), and that form was answered or taken back.
 FORM = "form.asked"
 FORM_CLOSED = "form.closed"
+# The agent waits for something only the user may type: a sudo password, a secret, a password manager's unlock, a
+# one-time code, or whether to save a login. The phone only says so and opens the chat: nothing secret goes through a
+# notification, and no answer comes from one (the idea comes from Nous' Hermes Mobile; this code is ours).
+SECRET = "secret.needed"
+# What is asked, by the words the app knows: the app writes its own sentence for each.
+SECRET_NEEDS = ("sudo", "secret", "unlock", "code", "login")
+# The agent asked the phone for something (phone_access.py): a silent nudge with no words, the phone looks for its
+# requests and answers them; nothing is shown (the idea comes from Nous' Hermes Mobile; this code is ours).
+PHONE_ASK = "phone.ask"
 MAX_NOTE_LINES = 4
 
 # What a device may ask not to receive. Requests always go.
@@ -105,6 +114,9 @@ def build(
     step: tuple[int, int, str] | None = None,
     unasked: bool = False,
     urgent: bool = False,
+    need: str = "",
+    since: int | None = None,
+    asks: str = "",
     now: float | None = None,
 ) -> dict[str, Any]:
     event: dict[str, Any] = {"id": identifier, "type": kind, "ts": int(now if now is not None else time.time()),
@@ -142,6 +154,12 @@ def build(
         event["questions"] = questions[:MAX_QUESTIONS]
     if tool and kind == PROGRESS:
         event["tool"] = clean(tool, 64)
+    # when the turn began (unix seconds): the phone's live line counts the time since (after Nous' Hermes Mobile)
+    if isinstance(since, int) and since > 0 and kind == PROGRESS:
+        event["since"] = since
+    # the agent waits on the user (an approval, a question, a secret): its live line says so, with what it asks
+    if asks in ("approval", "question", "secret") and kind == PROGRESS:
+        event["asks"] = asks
     # how far the agent's to-do list is ("3 of 6") and the item under way: the phone's live line (after Redde)
     if step and kind == PROGRESS:
         done, total, doing = step
@@ -157,6 +175,8 @@ def build(
         event["unasked"] = True
         if urgent:
             event["urgent"] = True
+    if kind == SECRET and need in SECRET_NEEDS:
+        event["need"] = need
     if kind == WIDGET:
         if lines:
             event["lines"] = [clean(x, 80) for x in lines if isinstance(x, str) and x.strip()][:MAX_NOTE_LINES]
@@ -208,7 +228,7 @@ def fit(event: dict[str, Any], maximum: int = MAX_EVENT_BYTES) -> dict[str, Any]
 def wants(kinds: Any, event: dict[str, Any]) -> bool:
     """Whether a device whose settings are [kinds] receives [event]. Requests, their end and tests always go."""
     kind = event.get("type")
-    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP, FORM, FORM_CLOSED):
+    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP, FORM, FORM_CLOSED, PHONE_ASK):
         return True  # a reminder is one the user set: that was the choice  # a call only exists when the user turned calls on: that was the choice
     chosen = set(kinds) if isinstance(kinds, (list, tuple, set)) else set(OPTIONAL_KINDS)
     if kind == REPLY:

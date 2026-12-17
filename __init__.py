@@ -27,7 +27,8 @@ _titles_lock = threading.Lock()
 TITLE_CACHE_S = 30.0
 
 HOOKS = ("pre_tool_call", "post_llm_call", "on_session_end", "pre_approval_request", "post_approval_response",
-         "on_human_input_request", "on_human_input_resolved", "subagent_start", "post_tool_call", "api_request_error")
+         "on_human_input_request", "on_human_input_resolved", "subagent_start", "post_tool_call", "api_request_error",
+         "on_session_prompt", "on_session_prompt_settled")
 # Heard only to know that a turn runs in this process, so the plugin never restarts a service in the middle of one
 # (updater.py). A Hermes without them is fine: the hooks above say it too.
 ACTIVITY_HOOKS = ("on_session_start", "pre_llm_call", "pre_api_request", "agent_loop_stopped")
@@ -268,6 +269,13 @@ def register(ctx: Any) -> None:
         todos.start_watch(delivery.enqueue)
     except Exception:  # noqa: BLE001 - the notifications do not depend on it
         logger.warning("pluk_notify: the task list did not start", exc_info=True)
+    # The agent uses the phone (phone_access.py): its phone_* tools, seen only once the user gave this agent a right
+    try:
+        from . import phone_access
+
+        phone_access.register(ctx)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the phone tools were not registered", exc_info=True)
     # Goals with checkpoints (goals.py): the agent's pluk_goal tool
     try:
         from . import goals

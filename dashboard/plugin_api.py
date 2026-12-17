@@ -52,6 +52,11 @@ them. Nothing new listens on the network.
     GET  /calendar  the user's Google Calendar between `start` and `end`, through Hermes' google-workspace skill
                     (calendar_today.py): title, times and place only; connected: false when the skill is not set up
     GET  /reply-speed  how fast a chat's newest replies were written (tokens per second), reply_speed.py
+    GET  /phone/rights        ?device_id=: what this phone gave each agent (phone_access.py)
+    POST /phone/rights        {device_id, profile, rights}: the whole list this phone gives this agent now; what
+                              waited for a right taken back is cancelled
+    POST /phone/pending       {device_id, can?}: the requests this phone may do now, handed to it (woken by phone.ask)
+    POST /phone/results/{id}  {device_id, outcome, result?, error?}: the phone's answer, once
     POST /answer    deny one waiting approval (the "Deny" button of a notification), or allow it once ("Approve",
                     after Conduit 0.216): only with the whole command the notification showed, the same as the one
                     waiting, and only a short one; the phone asks for its unlock (fingerprint or code) before sending.
@@ -87,7 +92,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access")})
 
 
 lib = _library()
@@ -291,6 +296,11 @@ async def post_unpair(request: Request, response: Response) -> Dict[str, Any]:
     _limited("pair")
     body = await _body(request)
     removed = await asyncio.to_thread(lambda: lib.store.Store().unpair(body.get("device_id")))
+    if removed:
+        try:
+            await asyncio.to_thread(lambda: lib.phone_access.cancel_all(str(body.get("device_id"))))
+        except Exception:  # noqa: BLE001
+            pass
     return {"ok": True, "removed": bool(removed)}
 
 
@@ -605,6 +615,62 @@ async def get_pair_desktop_claim(request: Request, response: Response) -> Dict[s
     if found is None:
         raise HTTPException(status_code=404, detail="Nothing waits for this pairing")
     return {"ok": True, **found}
+
+
+# ------------------------------------------------------------ the agent uses the phone (phone_access.py)
+# The idea comes from Nous' Hermes Mobile (hermes-mobile-app-connector, MIT); this code is ours.
+
+
+def _phone_error(error: Exception) -> HTTPException:
+    return HTTPException(status_code=getattr(error, "status", 400), detail=str(error))
+
+
+@router.get("/phone/rights")
+async def get_phone_rights(response: Response, device_id: str = Query(default="")) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "rights": await asyncio.to_thread(lambda: lib.phone_access.rights_of(device_id)),
+            "known": list(lib.phone_access.RIGHTS)}
+
+
+@router.post("/phone/rights")
+async def post_phone_rights(request: Request, response: Response) -> Dict[str, Any]:
+    """{device_id, profile, rights: [...]}: the whole list this phone gives this agent now."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        chosen = await asyncio.to_thread(lambda: lib.phone_access.set_rights(body.get("device_id"), body.get("profile"), body.get("rights")))
+    except lib.phone_access.PhoneError as error:
+        raise _phone_error(error) from None
+    return {"ok": True, "rights": chosen}
+
+
+@router.post("/phone/pending")
+async def post_phone_pending(request: Request, response: Response) -> Dict[str, Any]:
+    """{device_id, can?: [operations]}: what this phone may do now, handed to it."""
+    _no_store(response)
+    _limited("read")
+    body = await _body(request)
+    try:
+        rows = await asyncio.to_thread(lambda: lib.phone_access.pending(body.get("device_id"), body.get("can")))
+    except lib.phone_access.PhoneError as error:
+        raise _phone_error(error) from None
+    return {"ok": True, "requests": rows}
+
+
+@router.post("/phone/results/{ident}")
+async def post_phone_result(ident: str, request: Request, response: Response) -> Dict[str, Any]:
+    """{device_id, outcome: succeeded | failed | unavailable, result?, error?}."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request, lib.phone_access.MAX_RESULT_BYTES + 4096)
+    try:
+        await asyncio.to_thread(lambda: lib.phone_access.complete(body.get("device_id"), ident, body.get("outcome"),
+                                                                  body.get("result"), body.get("error") or ""))
+    except lib.phone_access.PhoneError as error:
+        raise _phone_error(error) from None
+    return {"ok": True}
 
 
 # ------------------------------------------------------------ the task list and the calendar (the Brief's Today card)
