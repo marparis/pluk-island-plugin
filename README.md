@@ -8,4 +8,5 @@ It is installed from the app (Settings › Notifications), or from Hermes: `herm
 Nothing in this repository is personal: no address, no key, no account. What the plugin needs (your Firebase service
 account, your Google key for the voice) stays in files on your own server.
 
-Parts of it follow hermes-conduit-notifier (MIT): see `LICENSE-CONDUIT`.
+Parts of it follow hermes-conduit-notifier (MIT): see `LICENSE-CONDUIT`. Ideas and some code also come from Conduit for
+Android (MIT): see `LICENSE-CONDUIT-ANDROID`.

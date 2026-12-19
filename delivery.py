@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable
 
 from . import events, fcm, sealing, unasked
+from . import store as store_module
 from .store import Store, service_account
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,9 @@ def deliver(event: dict[str, Any], *, store: Store | None = None, sender: fcm.Se
             result["skipped"] += 1
             continue
         try:
-            data = sealing.seal(str(device.get("secret") or ""), device_id, event)
+            # version 2 (a key id and an issued-at time bound in) once the phone asked for it; version 1 for an older app
+            version, kid, secret = store_module.sealing_key(device, time.time())
+            data = sealing.seal2(secret, kid, device_id, event) if version == 2 else sealing.seal(secret, device_id, event)
         except Exception:  # noqa: BLE001 - a damaged entry must not stop the others
             result["failed"] += 1
             result["error"] = "a device's pairing is damaged; pair it again"
@@ -211,6 +214,10 @@ def _run() -> None:
                 _note_call(event, result)
         except Exception:  # noqa: BLE001 - the thread must outlive any one event
             logger.warning("pluk_notify: delivery failed", exc_info=True)
+        # expired phone results go even when nobody reads them (phone_access.sweep; never throws)
+        from . import phone_access
+
+        phone_access.sweep()
 
 
 def stop(timeout: float = 2.0) -> None:

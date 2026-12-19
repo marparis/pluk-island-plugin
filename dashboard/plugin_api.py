@@ -56,7 +56,10 @@ them. Nothing new listens on the network.
     POST /phone/rights        {device_id, profile, rights}: the whole list this phone gives this agent now; what
                               waited for a right taken back is cancelled
     POST /phone/pending       {device_id, can?}: the requests this phone may do now, handed to it (woken by phone.ask)
-    POST /phone/results/{id}  {device_id, outcome, result?, error?}: the phone's answer, once
+    POST /phone/results/{id}  {device_id, outcome, result? | sealed?, error?}: the phone's answer, once; [sealed] is
+                              the result sealed for this plugin (sealing.seal_result), opened only when the agent reads it
+    POST /rotate    {device_id, have: [kids], confirm?, proof?, t?}: the phone speaks version 2 of the seal; the next key
+                    is offered sealed with the current one when it is due (store.Store.rotate)
     POST /answer    deny one waiting approval (the "Deny" button of a notification), or allow it once ("Approve",
                     after Conduit 0.216): only with the whole command the notification showed, the same as the one
                     waiting, and only a short one; the phone asks for its unlock (fingerprint or code) before sending.
@@ -266,7 +269,9 @@ async def get_config(response: Response) -> Dict[str, Any]:
     config = await asyncio.to_thread(lib.store.firebase_config)
     if config is None:
         raise HTTPException(status_code=409, detail="google-services.json is missing on the server, or it has no Android app com.pluk.island")
-    return {"ok": True, "firebase": config, "ready": bool(await asyncio.to_thread(lib.store.service_account)) and lib.sealing.available()}
+    # "seal": the newest version of the seal this plugin speaks (2: key ids, rotation, sealed phone results)
+    return {"ok": True, "firebase": config, "ready": bool(await asyncio.to_thread(lib.store.service_account)) and lib.sealing.available(),
+            "seal": 2}
 
 
 @router.post("/pair")
@@ -288,6 +293,21 @@ async def post_pair(request: Request, response: Response) -> Dict[str, Any]:
     if secret is not None:
         reply["secret"] = secret
     return reply
+
+
+@router.post("/rotate")
+async def post_rotate(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("pair")
+    body = await _body(request)
+    if not lib.sealing.available():
+        raise HTTPException(status_code=503, detail="The cryptography library is missing on the server")
+    try:
+        return await asyncio.to_thread(lambda: lib.store.Store().rotate(body.get("device_id"), body.get("have"),
+                                                                       body.get("confirm"), body.get("proof"),
+                                                                       offered_at=body.get("t")))
+    except lib.store.StoreError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
 
 
 @router.post("/unpair")
@@ -621,6 +641,11 @@ async def get_pair_desktop_claim(request: Request, response: Response) -> Dict[s
 # The idea comes from Nous' Hermes Mobile (hermes-mobile-app-connector, MIT); this code is ours.
 
 
+def _phone_sweep() -> None:
+    """Expired phone results go on every /phone/ route, not only when someone reads them (phone_access.sweep)."""
+    lib.phone_access.sweep()
+
+
 def _phone_error(error: Exception) -> HTTPException:
     return HTTPException(status_code=getattr(error, "status", 400), detail=str(error))
 
@@ -628,6 +653,7 @@ def _phone_error(error: Exception) -> HTTPException:
 @router.get("/phone/rights")
 async def get_phone_rights(response: Response, device_id: str = Query(default="")) -> Dict[str, Any]:
     _no_store(response)
+    await asyncio.to_thread(_phone_sweep)
     _limited("read")
     return {"ok": True, "rights": await asyncio.to_thread(lambda: lib.phone_access.rights_of(device_id)),
             "known": list(lib.phone_access.RIGHTS)}
@@ -637,6 +663,7 @@ async def get_phone_rights(response: Response, device_id: str = Query(default=""
 async def post_phone_rights(request: Request, response: Response) -> Dict[str, Any]:
     """{device_id, profile, rights: [...]}: the whole list this phone gives this agent now."""
     _no_store(response)
+    await asyncio.to_thread(_phone_sweep)
     _limited("answer")
     body = await _body(request)
     try:
@@ -650,6 +677,7 @@ async def post_phone_rights(request: Request, response: Response) -> Dict[str, A
 async def post_phone_pending(request: Request, response: Response) -> Dict[str, Any]:
     """{device_id, can?: [operations]}: what this phone may do now, handed to it."""
     _no_store(response)
+    await asyncio.to_thread(_phone_sweep)
     _limited("read")
     body = await _body(request)
     try:
@@ -663,11 +691,13 @@ async def post_phone_pending(request: Request, response: Response) -> Dict[str, 
 async def post_phone_result(ident: str, request: Request, response: Response) -> Dict[str, Any]:
     """{device_id, outcome: succeeded | failed | unavailable, result?, error?}."""
     _no_store(response)
+    await asyncio.to_thread(_phone_sweep)
     _limited("answer")
-    body = await _body(request, lib.phone_access.MAX_RESULT_BYTES + 4096)
+    body = await _body(request, lib.sealing.MAX_RESULT_CHARS + lib.phone_access.MAX_RESULT_BYTES + 4096)
     try:
         await asyncio.to_thread(lambda: lib.phone_access.complete(body.get("device_id"), ident, body.get("outcome"),
-                                                                  body.get("result"), body.get("error") or ""))
+                                                                  body.get("result"), body.get("error") or "",
+                                                                  sealed=body.get("sealed")))
     except lib.phone_access.PhoneError as error:
         raise _phone_error(error) from None
     return {"ok": True}

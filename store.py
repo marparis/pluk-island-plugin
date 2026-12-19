@@ -212,6 +212,37 @@ def telegram_keys(value: Any) -> dict[str, Any] | None:
     return {"id": api_id, "hash": api_hash.lower()}
 
 
+MAX_KEYS = 4
+
+
+def device_keys(device: dict[str, Any], now: float) -> list[dict[str, Any]]:
+    """A device's keys, oldest first, the current one last; a replaced one is kept for sealing.GRACE_S. A device paired
+    before version 2 has one key, its pairing secret, under the id "0"."""
+    raw = device.get("keys")
+    if not isinstance(raw, list):
+        secret = device.get("secret")
+        if not isinstance(secret, str) or not secret:
+            return []
+        return [{"kid": sealing.FIRST_KID, "secret": secret, "made": int(device.get("paired_at") or 0)}]
+    out = []
+    for key in raw:
+        if not isinstance(key, dict) or not sealing.KID.match(str(key.get("kid"))) or not isinstance(key.get("secret"), str):
+            continue
+        retired = key.get("retired")
+        if retired is not None and now - float(retired) > sealing.GRACE_S:
+            continue
+        out.append({k: key[k] for k in ("kid", "secret", "made", "retired") if k in key})
+    return out[-MAX_KEYS:]
+
+
+def sealing_key(device: dict[str, Any], now: float) -> tuple[int, str, str]:
+    """(version, kid, secret) a message to [device] is sealed with: version 2 once the device asked for it."""
+    keys = device_keys(device, now)
+    if device.get("seal") == 2 and keys:
+        return 2, keys[-1]["kid"], keys[-1]["secret"]
+    return 1, sealing.FIRST_KID, str(device.get("secret") or "")
+
+
 class Store:
     def __init__(self, folder: Path | None = None):
         self.folder = Path(folder) if folder is not None else data_dir()
@@ -261,6 +292,62 @@ class Store:
             now = int(time.time())
             devices[new_id] = {"token": token, "secret": secret, "name": label, "kinds": chosen, "paired_at": now, "seen_at": now}
             return new_id, secret
+
+        return self._update(DEVICES, "devices", change)
+
+    # ------------------------------------------------------------ the keys a device's messages are sealed with
+
+    # Rotation after Conduit for Android (push/NotificationE2E.kt and PushService.rotateE2EKey; MIT, (c) 2026 Conduit for
+    # Android contributors), done our way: the server makes the next key and offers it sealed with the current one when
+    # the phone next opens the app (POST /rotate); it is used only once the phone proved it holds it.
+
+    def keys_of(self, device_id: str, now: float | None = None) -> dict[str, str]:
+        """kid -> secret: what [device_id]'s answers may be sealed with (the current key and those still in grace)."""
+        device = self.devices().get(device_id)
+        if not isinstance(device, dict):
+            return {}
+        return {k["kid"]: k["secret"] for k in device_keys(device, time.time() if now is None else now)}
+
+    def rotate(self, device_id: Any, have: Any, confirm: Any = None, proof: Any = None, now: float | None = None,
+               offered_at: Any = None) -> dict[str, Any]:
+        """The phone's side of the exchange. [have]: the key ids it holds. [confirm], [proof] and [offered_at] (the offer's
+        `t`): it opened the offered key. The reply says the server's clock (`now`), for a phone whose clock is off.
+        Marks the device as speaking version 2; offers the next key when the current one is KEY_MAX_AGE_S old."""
+        if not isinstance(device_id, str) or not sealing.DEVICE_ID.match(device_id):
+            raise StoreError("unknown_device", "This device is not paired", 404)
+        held = {k for k in have if isinstance(k, str) and sealing.KID.match(k)} if isinstance(have, list) else set()
+        moment = time.time() if now is None else now
+
+        def change(devices: dict[str, Any]) -> dict[str, Any]:
+            device = devices.get(device_id)
+            if not isinstance(device, dict):
+                raise StoreError("unknown_device", "This device is not paired", 404)
+            keys = device_keys(device, moment)
+            if not keys:
+                raise StoreError("damaged", "This device's pairing is damaged; pair it again", 409)
+            current = keys[-1]
+            pending = device.get("next") if isinstance(device.get("next"), dict) else None
+            if confirm is not None and confirm != current["kid"]:
+                if (pending is None or confirm != pending.get("kid")
+                        or not sealing.proof_ok(str(pending.get("secret")), device_id, str(confirm), offered_at, proof, moment)):
+                    raise StoreError("bad_proof", "That key was not offered to this device", 409)
+                current["retired"] = int(moment)
+                current = {"kid": pending["kid"], "secret": pending["secret"], "made": int(moment)}
+                keys.append(current)
+                device.pop("next", None)
+                pending = None
+            if current["kid"] not in held:
+                raise StoreError("out_of_step", "This device no longer holds its key; pair it again", 409)
+            device["keys"] = keys
+            device["secret"] = current["secret"]  # what an older plugin, put back, would seal with
+            device["seal"] = 2
+            reply: dict[str, Any] = {"ok": True, "seal": 2, "kid": current["kid"], "now": int(moment)}
+            if moment - float(current.get("made") or 0) >= sealing.KEY_MAX_AGE_S:
+                if pending is None or not sealing.KID.match(str(pending.get("kid"))):
+                    pending = {"kid": sealing.new_kid(), "secret": sealing.new_secret(), "made": int(moment)}
+                    device["next"] = pending
+                reply["offer"] = sealing.offer(current["secret"], current["kid"], device_id, pending["kid"], pending["secret"], iat=int(moment))
+            return reply
 
         return self._update(DEVICES, "devices", change)
 
