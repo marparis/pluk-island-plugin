@@ -1,5 +1,6 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_report.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
+# Changed for PLUK Island: two random looks a day take the place of the report times nearest their windows (random_looks).
 """Pulse's report (designs/proactivity.md 13, slice 0 (d), first a shadow).
 
 A few times a day Pulse gathers what Hermes can already see (what Pulse
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import sqlite3
 from dataclasses import dataclass, field
@@ -1258,21 +1260,109 @@ def clock_text(value: Any) -> str:
     return ", ".join(f"{hour:02d}:{minute:02d}" for hour, minute in report_times(value))
 
 
-def _slots(now: float, zone: tzinfo, value: Any, days: range) -> list[float]:
+# Looks for a day ("YYYY-MM-DD" -> its random looks' minutes, None for a
+# window with none), or None for the times as set.
+Looks = Optional[Callable[[str], Optional[Sequence[Optional[int]]]]]
+
+
+def _slots(now: float, zone: tzinfo, value: Any, days: range, looks: Looks = None) -> list[float]:
     # On a spring-forward day a time in the gap resolves an hour off; once a year, harmless.
     local = datetime.fromtimestamp(now, zone)
-    return sorted((local + timedelta(days=day)).replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
-                  for day in days for hour, minute in report_times(value))
+    slots = []
+    for day in days:
+        date = local + timedelta(days=day)
+        times = report_times(value) if looks is None else day_times(value, looks(date.strftime("%Y-%m-%d")))
+        slots += [date.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+                  for hour, minute in times]
+    return sorted(slots)
 
 
-def last_slot(now: float, zone: tzinfo, value: Any) -> tuple[float, float]:
-    """The latest report time at or before now, and the one before it."""
-    *_, previous, latest = [at for at in _slots(now, zone, value, range(-2, 1)) if at <= now]
+def last_slot(now: float, zone: tzinfo, value: Any, looks: Looks = None) -> tuple[float, float]:
+    """The latest report time at or before now, and the one before it
+    (with ``looks``, each day's random looks in place of the times nearest
+    them: ``day_times``)."""
+    *_, previous, latest = [at for at in _slots(now, zone, value, range(-2, 1), looks) if at <= now]
     return latest, previous
 
 
-def next_time(now: float, zone: tzinfo, value: Any) -> float:
-    return next(at for at in _slots(now, zone, value, range(0, 2)) if at > now)
+def next_time(now: float, zone: tzinfo, value: Any, looks: Looks = None) -> float:
+    return next(at for at in _slots(now, zone, value, range(0, 3), looks) if at > now)
+
+
+# Two random looks a day (PLUK Island, docs/PLAN_VEILLE_2026-12-19.md lot 1):
+# a report at a time drawn each day in each of these windows (minutes of the
+# day, both ends included), never within LOOK_APART_MIN of the day before's
+# in the same window. Each takes the place of the set report time nearest
+# it within LOOK_SPAN (by default 13:00 and 18:00 of 08:00, 13:00, 18:00),
+# so Pulse reports as often as before; with no set time there, it adds none.
+LOOK_WINDOWS = ((10 * 60, 12 * 60), (15 * 60, 19 * 60))
+LOOK_SPAN = (10 * 60, 19 * 60)
+LOOK_APART_MIN = 60
+# The draws kept, {"YYYY-MM-DD": [minute, minute]}, the last LOOKS_KEEP days.
+LOOKS_DRAWN = "random_looks_drawn"
+LOOKS_KEEP = 5
+
+
+def draw_looks(day: str, previous: Optional[Sequence[Optional[int]]] = None) -> list[int]:
+    """The day's looks, a minute in each window: drawn from the day alone,
+    so a restart draws the same, and never within LOOK_APART_MIN of
+    ``previous`` (the day before's) in the same window."""
+    rng = random.Random(f"pluk-pulse-looks:{day}")
+    drawn = []
+    for index, (start, end) in enumerate(LOOK_WINDOWS):
+        before = previous[index] if previous is not None and index < len(previous) else None
+        allowed = [minute for minute in range(start, end + 1)
+                   if not isinstance(before, int) or abs(minute - before) >= LOOK_APART_MIN]
+        drawn.append(rng.choice(allowed or [start]))
+    return drawn
+
+
+def _drawn_minutes(value: Any) -> Optional[list[int]]:
+    if isinstance(value, list) and len(value) == len(LOOK_WINDOWS) and all(
+            isinstance(minute, int) and not isinstance(minute, bool) and 0 <= minute < 1440 for minute in value):
+        return list(value)
+    return None
+
+
+def day_looks(pulse_store: Any, day: str) -> list[int]:
+    """The looks of ``day`` ("YYYY-MM-DD"), drawn once and kept, so the day
+    after's keeps its distance from the ones that were."""
+    stored = pulse_store.get(LOOKS_DRAWN)
+    kept = stored if isinstance(stored, dict) else {}
+    found = _drawn_minutes(kept.get(day))
+    if found is not None:
+        return found
+    try:
+        before = (datetime.strptime(day, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        return draw_looks(day)
+    previous = _drawn_minutes(kept.get(before))
+    drawn = draw_looks(day, previous if previous is not None else draw_looks(before))
+    days = sorted({**{key: item for key, item in kept.items() if _drawn_minutes(item) is not None},
+                   day: drawn}.items())[-LOOKS_KEEP:]
+    pulse_store.swap(LOOKS_DRAWN, stored, dict(days))  # lost to another process: it drew the same
+    return drawn
+
+
+def day_times(value: Any, looks: Optional[Sequence[Optional[int]]]) -> list[tuple[int, int]]:
+    """The day's report times: ``value``'s, each look (a minute of the day;
+    None for a window without one) in place of the set time within
+    LOOK_SPAN nearest its window, nearest first. A window left with no
+    set time to take gets no look."""
+    times = report_times(value)
+    if not looks:
+        return times
+    spare = [time for time in times if LOOK_SPAN[0] <= time[0] * 60 + time[1] <= LOOK_SPAN[1]]
+    pairs = sorted((abs(hour * 60 + minute - (start + end) / 2), index, (hour, minute))
+                   for index, (start, end) in enumerate(LOOK_WINDOWS) if index < len(looks)
+                   and isinstance(looks[index], int) for hour, minute in spare)
+    taken: dict[int, tuple[int, int]] = {}
+    for _, index, time in pairs:
+        if index not in taken and time not in taken.values():
+            taken[index] = time
+    kept = [time for time in times if time not in taken.values()]
+    added = [divmod(int(looks[index]), 60) for index in taken]
+    return sorted(set(kept + added))
 
 
 def slot_on(now: float, zone: tzinfo, value: Any, day: int) -> float:

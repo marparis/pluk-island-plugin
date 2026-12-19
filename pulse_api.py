@@ -23,8 +23,12 @@ phone's calendar) is refused, as Conduit refuses it on a host where no phone sha
     POST /pulse/learned/undo    {"id": n}
     POST /pulse/learned/reset   {"scope", "value"}
     PUT  /pulse/levels          {"kind", "level"}
-    GET  /pulse/left_out        what reports considered and left out
+    GET  /pulse/left_out        what reports considered and left out, then what Pulse held back (negative ids,
+                                "can_bring_up": false; PLUK Island, docs/PLAN_VEILLE_2026-12-19.md lot 2)
     POST /pulse/left_out/bring_up  {"id": n}
+    GET  /pulse/never           the subjects dropped for good (PLUK Island, lot 2)
+    POST /pulse/never           {"card": n}: "Never this subject" on a card (the card is put away too)
+    POST /pulse/never/remove    {"id": n}
 
 Nothing here imports Pulse until a route is called, so the Dashboard loads the plugin's routes even where Hermes
 lacks what Pulse needs.
@@ -317,3 +321,24 @@ async def post_pulse_bring_up(request: Request, response: Response) -> Dict[str,
     _no_store(response)
     candidate_id = (await _body(request)).get("id")
     return await _route(lambda control, store, home: {"card": control.bring_up(store, candidate_id, home)}, reads_only=True)
+
+
+@router.get("/pulse/never")
+async def get_pulse_never(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    return await _route(lambda control, store, home: {"subjects": control.never_subjects(store)}, reads_only=True)
+
+
+@router.post("/pulse/never")
+async def post_pulse_never(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    card_id = (await _body(request)).get("card")
+    return await _route(lambda control, store, home: {"subject": control.never_card(store, card_id)}, reads_only=True)
+
+
+@router.post("/pulse/never/remove")
+async def post_pulse_never_remove(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    subject_id = (await _body(request)).get("id")
+    return await _route(lambda control, store, home: {"removed": control.never_remove(store, subject_id),
+                                                      "subjects": control.never_subjects(store)}, reads_only=True)

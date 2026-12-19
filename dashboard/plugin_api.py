@@ -36,6 +36,8 @@ them. Nothing new listens on the network.
     POST /mute      mutes a chat for a while or until unmuted, or unmutes it
     /pulse...       Pulse, the assistant that speaks first (pulse_api.py lists its routes)
     /workstreams... a bot's work: its workstreams, their settings and the user's actions on them (work_api.py)
+    /quick-commands... the watch's quick commands, made in the app, run without a model (quick_commands_api.py)
+    /boards/pins... the boards pinned in the Brief, kept up to date by Pulse (board_pins_api.py)
     GET  /memory    a profile's memory, entry by entry (MEMORY.md: what the agent learned; USER.md: what it knows of the user)
     POST /memory    adds, corrects or forgets one entry, through Hermes' own memory store (memory_files.py)
     GET  /todos     the user's task list (todos.py), open items first
@@ -95,7 +97,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api")})
 
 
 lib = _library()
@@ -104,6 +106,10 @@ router = APIRouter()
 router.include_router(lib.pulse_api.router)
 # Bot workstreams' routes (work_api.py, after Hermes Conduit's; MIT, (c) 2026 Hermes Conduit contributors)
 router.include_router(lib.work_api.router)
+# The watch's quick commands (quick_commands_api.py; docs/PLAN_VEILLE_2026-12-19.md lot 6)
+router.include_router(lib.quick_commands_api.router)
+# The boards pinned in the Brief, refreshed by Pulse (board_pins_api.py; docs/PLAN_VEILLE_2026-12-19.md lot 5c)
+router.include_router(lib.board_pins_api.router)
 # Pairing the PC with the phone (pairing.py): the claim route accepts the pairing secret, and only that
 PAIRING_READY = lib.pairing.register()
 

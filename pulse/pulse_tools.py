@@ -1,5 +1,6 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_tools.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
+# Changed for PLUK Island: a pinned board's refresh turn (board_pins, kind "board") may look things up, the web too.
 """What a Pulse turn may call (proactivity.md 7.6; designs/pulse-look-first.md).
 
 Default deny: an allowlist kept in code, each entry with the reason it has no
@@ -20,7 +21,9 @@ logger = logging.getLogger(__name__)
 
 # The Pulse turns that may look things up (pulse.REPORT, FOLLOWUP, BRIEF and
 # MOMENT, a pick the look ahead held for a place); a probe gets nothing.
-LOOK_KINDS = frozenset({"report", "followup", "brief", "moment"})
+LOOK_KINDS = frozenset({"report", "followup", "brief", "moment", "board"})
+# A pinned board's refresh (PLUK Island, board_pins): the user asked for that board, often from the web.
+BOARD = "board"
 FOLLOWUP = "followup"
 # A follow-up about what the user or Hermes said in a chat may search the web.
 # A watch's check reads the Shortcuts inbox (other people's words), and
@@ -122,7 +125,7 @@ class Turn:
 
     @property
     def searches(self) -> bool:
-        return self.kind == FOLLOWUP and self.item_kind in SEARCH_ITEM_KINDS
+        return self.kind == BOARD or (self.kind == FOLLOWUP and self.item_kind in SEARCH_ITEM_KINDS)
 
 
 @dataclass(frozen=True)

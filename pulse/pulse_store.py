@@ -1,6 +1,7 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_store.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
-# Changed for PLUK Island: its own database, apart from Conduit's.
+# Changed for PLUK Island: its own database, apart from Conduit's; the random looks and the daily cap's defaults; an
+# attempt's chat set once the boards' hidden chat is made (board_pins).
 """Pulse's own state: its settings, every delivery attempt, the outcome ledger and memory.
 
 Pulse (designs/proactivity.md) sends messages as turns in one home chat. This
@@ -57,6 +58,13 @@ DEFAULTS: dict[str, Any] = {
     # phone's time zone unless one is set here.
     "daily_report": True,
     "report_time": "08:00,13:00,18:00",
+    # Two random looks a day (pulse_report.LOOK_WINDOWS), in place of the
+    # report times nearest them: as many reports as before, at times drawn
+    # each day.
+    "random_looks": True,
+    # At most this many of Pulse's messages a day, every kind together
+    # (pulse_hours.daily_cap); None for no cap.
+    "daily_push_cap": 6,
     "time_zone": "",
     "report_requested": False,
     # "all": the report and memory also read every other profile's chats,
@@ -108,6 +116,8 @@ DEFAULTS: dict[str, Any] = {
     "memory_since": None,
     "memory_run_at": 0.0,
     "memory_requested": False,
+    # When reading the Pulse feed last asked memory to run (pulse_control.wake_memory).
+    "memory_woken_at": None,
     "followups_now_requested": None,  # when `pulse followups now` asked (pulse_followup)
     # Memory stops for the day once its model calls used this many tokens.
     "memory_daily_tokens": 300_000,
@@ -855,9 +865,9 @@ class PulseStore:
             )
 
     def update_attempt(self, attempt_id: str, *, state: Optional[str] = None, detail: Optional[str] = None,
-                       turn_id: Optional[str] = None) -> None:
+                       turn_id: Optional[str] = None, session_key: Optional[str] = None) -> None:
         sets, values = ["updated_at=?"], [time.time()]
-        for column, value in (("state", state), ("detail", detail), ("turn_id", turn_id)):
+        for column, value in (("state", state), ("detail", detail), ("turn_id", turn_id), ("session_key", session_key)):
             if value is not None:
                 sets.append(f"{column}=?")
                 values.append(value)

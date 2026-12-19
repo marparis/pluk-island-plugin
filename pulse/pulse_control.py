@@ -1,5 +1,6 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_control.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
+# Changed for PLUK Island: reading the feed wakes memory after an hour without a run; the random looks and daily cap settings; What it left out also lists what Pulse held back, and the subjects dropped for good (pulse_silence, lot 2).
 """Pulse as data, for Conduit's Settings > Pulse page and the CLI alike:
 its state, the settings a tester changes, and the backfill's steps. Nothing
 here prints; a step Pulse won't take raises Refused with a code that each
@@ -7,6 +8,7 @@ caller words its own way."""
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +20,9 @@ from . import pulse_host as host
 from . import pulse_prefs
 from . import pulse_report
 from . import pulse_picks
+from . import pulse_silence
+
+logger = logging.getLogger(__name__)
 
 RECENT = 5
 ITEMS = 200
@@ -194,7 +199,7 @@ SETTINGS = ("enabled", "memory", "followups", "daily_report", "report_profiles",
             "time_zone",
             "brief_time", "model", "nudge", "memory_daily_tokens", "followup_daily_tokens", "note",
             "quiet_days", "quiet_until", "night", "look_ahead", "inbox_deadlines", "look_first", "where",
-            "private_pushes", "spots")
+            "private_pushes", "spots", "random_looks", "daily_push_cap")
 # What a daily token budget may be set to.
 MIN_DAILY_TOKENS = 10_000
 MAX_DAILY_TOKENS = 5_000_000
@@ -246,7 +251,11 @@ def update(pulse_store: Any, body: Any, home: Any = None) -> None:
     "today", a day (YYYY-MM-DD) or epoch seconds for "quiet_until", when a
     quiet spell ends, in the user's time zone (``home`` finds it); two
     "HH:MM" (from, to) for "night", when nothing pushes (pulse_hours), or
-    [] for none."""
+    [] for none; a boolean for "random_looks" (two reports a day at times
+    drawn each day, in place of the set times nearest them: pulse_report.
+    day_times); a whole number from pulse_hours.MIN_CAP to MAX_CAP, or null
+    for none, for "daily_push_cap" (the most messages Pulse sends in a day,
+    every kind together: pulse_hours.daily_cap)."""
     if not isinstance(body, dict):
         raise Refused("invalid", field="")
     for field in body:
@@ -254,7 +263,7 @@ def update(pulse_store: Any, body: Any, home: Any = None) -> None:
             raise Refused("invalid", field=str(field)[:64])
     changes: dict[str, Any] = {}
     for field in ("enabled", "memory", "followups", "daily_report", "look_ahead", "inbox_deadlines", "look_first",
-                  "where", "private_pushes", "spots"):
+                  "where", "private_pushes", "spots", "random_looks"):
         if field in body:
             if not isinstance(body[field], bool):
                 raise Refused("invalid", field=field)
@@ -338,6 +347,12 @@ def update(pulse_store: Any, body: Any, home: Any = None) -> None:
         changes["quiet_days"] = sorted(set(value))
     if "quiet_until" in body:
         changes["quiet_until"] = _quiet_until(pulse_store, body["quiet_until"], home)
+    if "daily_push_cap" in body:
+        value = body["daily_push_cap"]
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool)
+                                      and pulse_hours.MIN_CAP <= value <= pulse_hours.MAX_CAP):
+            raise Refused("invalid", field="daily_push_cap")
+        changes[pulse_hours.CAP_SETTING] = value
     if "night" in body:
         night = pulse_hours.parse_night(body["night"])
         if night is None:
@@ -543,6 +558,38 @@ def _do_it_likes(pulse_store: Any, home: Optional[Path], cards: list[dict], chat
 DO_IT_LIKE_S = 60 * 86400.0
 
 
+def _times_today(pulse_store: Any, zone: Any, now: float) -> list[str]:
+    looks = pulse.report_looks(pulse_store, zone)
+    value = pulse_store.get("report_time")
+    times = pulse.report.report_times(value) if looks is None else pulse.report.day_times(
+        value, looks(datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")))
+    return [f"{hour:02d}:{minute:02d}" for hour, minute in times]
+
+
+# Opening the app wakes Pulse (PLUK Island, docs/PLAN_VEILLE_2026-12-19.md
+# lot 1): reading the feed asks for a memory run when the last one is older
+# than this, at most once in this long. Only a flag: the read stays fast.
+WAKE_AFTER_S = 3600.0
+
+
+def wake_memory(pulse_store: Any, now: float) -> bool:
+    """Asks for a memory run (``memory_requested``) when memory's last run is
+    WAKE_AFTER_S old and no read asked in that long; whether it asked."""
+    if not pulse_store.get("enabled") or not pulse_store.get("memory"):
+        return False
+    last = pulse_store.get("memory_run_at")
+    if _number(last) and now - last < WAKE_AFTER_S:
+        return False
+    woke = pulse_store.get("memory_woken_at")
+    if _number(woke) and 0 <= now - woke < WAKE_AFTER_S:
+        return False
+    if not pulse_store.swap("memory_woken_at", woke, now):
+        return False  # another read asked just now
+    pulse_store.set("memory_requested", True)
+    pulse.wake()
+    return True
+
+
 def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learning.CARDS,
          proposals: bool = False, looks: bool = False) -> dict[str, Any]:
     """The Pulse screen: what Pulse brought the user, newest first, how many
@@ -572,6 +619,11 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
     marks = pulse_store.done_marks([card["id"] for card in cards])
     acts = pulse_store.acted_at([card["id"] for card in cards])
     now = time.time()
+    if on:
+        try:
+            wake_memory(pulse_store, now)
+        except Exception:  # noqa: BLE001 — waking is never worth the feed
+            logger.debug("Pulse: reading the feed couldn't wake memory", exc_info=True)
     zone = pulse.report_zone(pulse_store, Path(home) if home is not None else Path("."), now)
     # A card from a Kanban task's worker names the task (pulse_followup.worker_tasks).
     workers = pulse_followup.worker_tasks(Path(home), cards) if home is not None else {}
@@ -808,6 +860,8 @@ LEFT_OUT = 100
 # The journal rows read for it, newest first: far more than a day's lists
 # hold, so the order above is kept whatever ``limit`` cuts.
 LEFT_OUT_ROWS = 5000
+# The most of what Pulse held back (pulse_silence) the list shows after them.
+SILENCES_SHOWN = 50
 # What left a candidate out (an entry's "from").
 REPORT, LOOK_AHEAD = "report", "look_ahead"
 LEFT_OUT_ORDER = (pulse_candidates.QUIETED, pulse_candidates.MUTED, pulse_candidates.OFF,
@@ -858,11 +912,21 @@ def left_out(pulse_store: Any, home: Optional[Path] = None, now: Optional[float]
                     "chat_id": row["chat_id"] or "", "chat_title": "", "item_id": row["item_id"],
                     "due_at": row["due_at"], "card_id": row["card_id"],
                     # Which part of Pulse left it out: a report, or the daily look ahead.
-                    "from": LOOK_AHEAD if str(row["run_id"]).startswith(pulse_ahead.RUN_PREFIX) else REPORT})
+                    "from": LOOK_AHEAD if str(row["run_id"]).startswith(pulse_ahead.RUN_PREFIX) else REPORT,
+                    "next_at": None, "can_bring_up": True})
     order = {decision: n for n, decision in enumerate(LEFT_OUT_ORDER)}
     out.sort(key=lambda entry: (order.get(entry["decision"], len(order)), -entry["created_at"],
                                 -(entry["value"] or 0), entry["id"]))
     out = out[:limit]
+    # Then what Pulse held back (pulse_silence): a follow-up that checks again
+    # later, a reminder or message held by the day's counts, the night or a
+    # quiet time. Each with a negative id and can_bring_up false.
+    now_ = time.time() if now is None else now
+    try:
+        zone = pulse.report_zone(pulse_store, Path(home) if home is not None else Path("."), now_)
+    except Exception:  # noqa: BLE001
+        zone = None
+    out += pulse_silence.entries(pulse_store, now_, zone)[:SILENCES_SHOWN]
     # Titles only for what's listed: each can be a read of Hermes's chats.
     titles: dict[tuple[str, str], str] = {}
     for entry in out:
@@ -871,6 +935,37 @@ def left_out(pulse_store: Any, home: Optional[Path] = None, now: Optional[float]
             titles[chat] = _chat_title(pulse_store, home, *chat)
         entry["chat_title"] = titles.get(chat, "")
     return out
+
+
+def never_subjects(pulse_store: Any) -> list[dict[str, Any]]:
+    """The subjects the user dropped for good, newest first (pulse_silence)."""
+    return [pulse_silence.entry(row) for row in pulse_silence.subjects(pulse_store)]
+
+
+def never_card(pulse_store: Any, card_id: Any, now: Optional[float] = None) -> dict[str, Any]:
+    """"Never this subject" on a card: its subject (pulse_silence.keywords
+    of its title or news) is dropped for good from reports, random looks,
+    look aheads and follow-ups, and the card is put away. Refused for a card
+    that isn't there or says nothing to keep."""
+    if not isinstance(card_id, int) or isinstance(card_id, bool):
+        raise Refused("invalid", field="card")
+    card = pulse_store.card(card_id)
+    if card is None:
+        raise Refused("invalid", field="card")
+    now = time.time() if now is None else now
+    row = pulse_silence.add(pulse_store, pulse_silence.card_text(card), now=now, card_id=card_id)
+    if row is None:
+        raise Refused("invalid", field="card")
+    if card.get("dismissed_at") is None:
+        _learning(lambda: pulse_learning.dismiss(pulse_store, card_id, True, now=now, rest_until=None))
+    return pulse_silence.entry(row)
+
+
+def never_remove(pulse_store: Any, subject_id: Any) -> bool:
+    """Takes a subject off the dropped list; whether it was there."""
+    if not isinstance(subject_id, int) or isinstance(subject_id, bool):
+        raise Refused("invalid", field="id")
+    return pulse_silence.remove(pulse_store, subject_id)
 
 
 def _chat_title(pulse_store: Any, home: Optional[Path], profile: str, chat_id: str) -> str:
@@ -978,8 +1073,18 @@ def state(pulse_store: Any, home: Path, now: Optional[float] = None) -> dict[str
                          for hour, minute in pulse.report.report_times(pulse_store.get("report_time"))],
         "time_zone": str(zone),
         "time_zone_set": pulse_store.get("time_zone") or "",
-        "next_report_at": pulse.report.next_time(now, zone, pulse_store.get("report_time"))
+        "next_report_at": pulse.report.next_time(now, zone, pulse_store.get("report_time"),
+                                                 pulse.report_looks(pulse_store, zone))
         if pulse_store.get("daily_report") else None,
+        # Two random looks a day in place of the set times nearest them, and
+        # today's times with them (pulse_report.day_times).
+        "random_looks": bool(pulse_store.get("random_looks")),
+        "report_times_today": _times_today(pulse_store, zone, now),
+        # The most messages Pulse sends in a day (None: no cap), and how many went today.
+        "daily_push_cap": pulse_hours.daily_cap(pulse_store),
+        "pushes_today": pulse_hours.sent_today(pulse_store, zone, now),
+        # How many subjects the user dropped for good (GET /pulse/never lists them; lot 2).
+        "never_subjects": len(pulse_silence.subjects(pulse_store)),
         "report_profiles": "all" if profiles == "all" else "this",
         # The other profiles it reads, and the ones left out by name that
         # are there now (issue 3241); a plugin without the second can't leave any out.

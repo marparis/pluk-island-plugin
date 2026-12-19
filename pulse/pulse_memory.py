@@ -1,5 +1,6 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_memory.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
+# Changed for PLUK Island: a chat is read after 30 quiet minutes, not 20.
 """Pulse memory, slice 1 (designs/pulse-slice-1.md, proactivity.md 3.1-3.2).
 
 Pulse reads each chat a person had once it has gone quiet, from where it
@@ -71,14 +72,14 @@ TASK_DESCRIPTION = ("Reads chats once they go quiet and keeps what Pulse should 
                     "log, lists what its reports could bring up and checks follow-ups. Auto uses the Pulse chat's "
                     "model.")
 KINDS = ("commitment", "promise", "intention", "interest", "fact", "watch")
-# A chat is read once it has been quiet this long.
-IDLE_S = 1200.0
+# A chat is read once it has been quiet this long (30 minutes; Conduit's was 20).
+IDLE_S = 1800.0
 # Sooner when a line of the user's not read yet names a day or a time
 # (``said_a_date``): what they said they'd do by then gets its Remind me or
 # Add to calendar card (pulse_proposals.from_memory) while they're still
-# on it, not twenty minutes on (stage 5 of Eric's 2026-12-04 proactive-agents
+# on it, not thirty minutes on (stage 5 of Eric's 2026-12-04 proactive-agents
 # picks: Pulse wakes on events, not only on timers). It reads what memory
-# reads anyway, only sooner, though something called off within those twenty
+# reads anyway, only sooner, though something called off within those thirty
 # minutes may already have its card. The words it knows (``_DATED``) are a
 # best effort, and a line older than the newest DATED_ROWS unread is missed:
 # either way the chat waits for IDLE_S, as before.

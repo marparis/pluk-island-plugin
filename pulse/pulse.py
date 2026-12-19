@@ -1,6 +1,6 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
-# Changed for PLUK Island: its own loop slot, apart from Conduit's; thread names.
+# Changed for PLUK Island: its own loop slot, apart from Conduit's; thread names; the random looks in the report's times; the daily cap on reports and moments; reports and moments held go in the journal of silence (pulse_silence); the boards pinned in the Brief are refreshed in a hidden turn of their own (board_pins).
 """Pulse, slice 0: the home chat delivery probe (designs/proactivity.md 6.4-6.4.2, 7.6).
 
 Off unless turned on (``hermes conduit-push pulse on``). When on, the
@@ -78,6 +78,7 @@ from . import pulse_proposals as proposals
 from . import pulse_push as push
 from . import pulse_quiet as quiet
 from . import pulse_report as report
+from . import pulse_silence as silence
 from . import pulse_spots as spots
 from . import pulse_store as store
 from . import pulse_tools as tools
@@ -89,6 +90,8 @@ REPORT = "report"
 FOLLOWUP = followup.FOLLOWUP
 BRIEF = brief.BRIEF
 MOMENT = places.MOMENT
+# A pinned board's refresh (PLUK Island, board_pins): a hidden turn in Pulse's own boards chat; it never pushes.
+BOARD = tools.BOARD
 # Settings > Pulse's model for Pulse's turns ({"provider", "model"}); unset,
 # they run on the Pulse chat's own model.
 MODEL = "turn_model"
@@ -324,6 +327,10 @@ def turn_note(pulse_store: store.PulseStore, row: dict) -> str:
     report, follow-up, brief or held pick may look things up first
     (pulse_tools)."""
     kind = row["kind"]
+    if kind == BOARD:
+        from .. import board_pins
+        look = looks_first(pulse_store)
+        return board_pins.note(look, tools.uses(_tool_turn(pulse_store, row)), tools.MAX_PER_TURN)
     if kind not in (REPORT, FOLLOWUP, BRIEF, MOMENT):
         return PROBE_NOTE
     if not looks_first(pulse_store):
@@ -529,6 +536,9 @@ def pre_tool_call(session_id: str, turn_id: Any, tool_name: Any = None,
     attempt = _turn_attempt(session_id, turn_id)
     if attempt is None:
         return {"action": "block", "message": BLOCK_MESSAGE}
+    if attempt["kind"] == BOARD and str(tool_name or "") == "pluk_show":
+        from .. import board_pins
+        return board_pins.show_verdict(session_id, turn_id)  # a pinned board's refresh draws it again
     pulse_store = open_store()
     if not looks_first(pulse_store):
         return {"action": "block", "message": BLOCK_MESSAGE}
@@ -545,6 +555,9 @@ def pre_tool_call(session_id: str, turn_id: Any, tool_name: Any = None,
                 today[label] = today.get(label, 0) + 1
             pulse_store.set(LOOK_COUNTS, {"day": _utc_day(now), "counts": today})
             pulse_store.note_looked(attempt["attempt_id"], verdict.labels)
+    if verdict.propose and attempt["kind"] == BOARD:
+        from .. import board_pins
+        return {"action": "block", "message": board_pins.NO_ADDS_BLOCK}
     if verdict.propose:
         # A calendar add never runs: it's kept as a suggestion with an Add
         # button. Not a look-up, so outside the lock: its caps are counted
@@ -681,7 +694,15 @@ def turn_ended(session_id: str, turn_id: Any) -> None:
 
 def post_tool_call(**kwargs: Any) -> None:
     """The outcome ledger's row for one tool call, in any session, while
-    Pulse is on (pulse_ledger)."""
+    Pulse is on (pulse_ledger). A pinned board's refresh keeps the board it
+    drew (board_pins.after_tool)."""
+    if kwargs.get("tool_name") == "pluk_show":
+        try:
+            from .. import board_pins
+            board_pins.after_tool(_turn_attempt(str(kwargs.get("session_id") or ""), kwargs.get("turn_id")),
+                                  kwargs.get("tool_name"), kwargs.get("result"))
+        except Exception:  # noqa: BLE001 — the pin keeps its board
+            logger.warning("pluk_notify: Pulse couldn't keep a refreshed board", exc_info=True)
     ledger.record(get_hermes_home(), **{key: kwargs.get(key) for key in (
         "tool_name", "args", "result", "session_id", "turn_id", "task_id", "tool_call_id", "status",
         "error_type", "error_message")}, duration_ms=kwargs.get("duration_ms") or 0)
@@ -794,6 +815,12 @@ def tick(now: Optional[float] = None) -> None:
     pulse_store.trim_finished(FOLLOWUP)  # likewise the chat a follow-up quotes
     pulse_store.trim_finished(BRIEF)
     pulse_store.trim_finished(MOMENT)  # and what a held pick rests on
+    # A pinned board's refresh that is over takes its board, Pulse on or off.
+    try:
+        from .. import board_pins
+        board_pins.settle(pulse_store, Path(home), now)
+    except Exception:  # noqa: BLE001 — the pins stay as they were
+        logger.warning("pluk_notify: Pulse couldn't settle the pinned boards", exc_info=True)
     if not on:
         return
     # The loop's heartbeat: `pulse status` warns when nothing runs the loop.
@@ -842,9 +869,11 @@ def tick(now: Optional[float] = None) -> None:
     places.release_picks(pulse_store, now)
     _maybe_memory(pulse_store, home, now)
     # One new turn per tick: a probe first, then a follow-up, a held pick, the brief, then the report.
+    # Then a pinned board that is due or asked for (board_pins).
     if not _maybe_probe(pulse_store, home, now) and not _maybe_followup(pulse_store, home, now) \
-            and not _maybe_moment(pulse_store, home, now) and not _maybe_brief(pulse_store, home, now):
-        _maybe_report(pulse_store, home, now)
+            and not _maybe_moment(pulse_store, home, now) and not _maybe_brief(pulse_store, home, now) \
+            and not _maybe_report(pulse_store, home, now):
+        _maybe_board(pulse_store, home, now)
 
 
 # Why a report or brief card is on the Pulse screen. A report gives none: a
@@ -1061,6 +1090,16 @@ def _send(pulse_store: store.PulseStore, *, kind: str, chat_id: str, text: Any) 
                            chat_id=chat_id, text=text)
 
 
+def _maybe_board(pulse_store: store.PulseStore, home: Path, now: float) -> bool:
+    """Refreshes the next pinned board that is asked for or due (board_pins); True when its turn went."""
+    try:
+        from .. import board_pins
+        return board_pins.maybe_refresh(pulse_store, Path(home), now)
+    except Exception:  # noqa: BLE001 — a board is never worth a tick
+        logger.warning("pluk_notify: Pulse couldn't refresh a pinned board", exc_info=True)
+        return False
+
+
 def _quiet(pulse_store: store.PulseStore, home: Path, now: float) -> bool:
     """Whether Pulse keeps to itself now (pulse_quiet): nothing goes on its
     own, only what the user asked for."""
@@ -1107,15 +1146,26 @@ def _maybe_report(pulse_store: store.PulseStore, home: Path, now: float) -> bool
         if pulse_store.swap(REPORT_RUN, stored, dropped):
             stored = dropped  # so a run asked for now starts from it
         pending = False
-    if pending and not asked and not run.get("asked") and _quiet(pulse_store, home, now):
-        # Pulse went quiet while a scheduled report was on its way: it doesn't
-        # go. One asked for by hand still does.
+    if pending and not asked and not run.get("asked") and (_quiet(pulse_store, home, now)
+                                                         or _capped(pulse_store, home, now)):
+        # Pulse went quiet while a scheduled report was on its way, or the
+        # day's cap was reached meanwhile: it doesn't go. One asked for by
+        # hand still does.
+        _note_report(pulse_store, home, now, silence.QUIET if _quiet(pulse_store, home, now) else silence.CAPPED)
         dropped = {**run, "state": RUN_DROPPED}
         if pulse_store.swap(REPORT_RUN, stored, dropped):
             stored = dropped
         pending = False
-    if not pending and not asked and (_quiet(pulse_store, home, now) or not _report_due(pulse_store, home, now)):
-        return False  # a quiet day: the next scheduled one covers it
+    if not pending and not asked:
+        # A quiet day, or the day's cap reached: the next scheduled one covers it.
+        if _quiet(pulse_store, home, now):
+            _note_report(pulse_store, home, now, silence.QUIET)
+            return False
+        if not _report_due(pulse_store, home, now):
+            return False
+        if _capped(pulse_store, home, now):
+            _note_report(pulse_store, home, now, silence.CAPPED)
+            return False
     if any(row["kind"] == REPORT for row in pulse_store.in_flight()):
         if asked:
             logger.info("conduit_push: Pulse: a report is already in flight; not sending another")
@@ -1195,7 +1245,7 @@ def _report_run(home: Path, chat_id: str, run: dict) -> None:
                     room, found = candidates.FALLBACK_REPLY_TOKENS, candidates.RETRY_FOUND
                 logger.info("conduit_push: Pulse: the report's candidate list failed; asking once more",
                             exc_info=True)
-        candidates.decide(pulse_store, rows, now=now, zone=zone)
+        candidates.decide(pulse_store, rows, now=now, zone=zone, moved=chat_moved(home))
         ready = {**run, "state": RUN_READY, "since": gathered.since, "tokens": tokens}
         if not pulse_store.finish_run(REPORT_RUN, run, rows, ready, now=now):
             logger.info("conduit_push: Pulse: the report's candidate list took too long; that report is skipped")
@@ -1276,6 +1326,12 @@ def _maybe_moment(pulse_store: store.PulseStore, home: Path, now: float) -> bool
     card = places.next_pick(pulse_store)
     if card is None:
         return False
+    if _capped(pulse_store, home, now):
+        silence.note(pulse_store, f"moment:{card['id']}", decision=silence.CAPPED,
+                     text=str(card.get("news") or card.get("title") or ""), source=silence.MOMENT, now=now,
+                     kind=str(card.get("topic") or ""), profile=str(card.get("profile") or ""),
+                     chat_id=str(card.get("chat_id") or ""))
+        return False  # the day's cap: it waits for the next time (pulse_places.settle_picks)
     chat, problem = home_chat(pulse_store, home)
     _log_problem(problem)
     if chat is None:
@@ -1718,11 +1774,64 @@ def report_zone(pulse_store: store.PulseStore, home: Path, now: Optional[float] 
     return _zone_cache[1]
 
 
+def report_looks(pulse_store: store.PulseStore, zone: Any) -> report.Looks:
+    """The day's random looks (pulse_report.day_looks) for the report's
+    times, with a window's left out when its look falls in the night the
+    user set (pulse_hours); None while random looks are off."""
+    if not pulse_store.get("random_looks"):
+        return None
+
+    def looks(day: str) -> list[Optional[int]]:
+        drawn = report.day_looks(pulse_store, day)
+        try:
+            start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=zone)
+        except ValueError:
+            return [None] * len(drawn)
+        return [None if hours.is_night(pulse_store, zone, start.replace(hour=minute // 60, minute=minute % 60)
+                                       .timestamp()) else minute for minute in drawn]
+    return looks
+
+
+def _capped(pulse_store: store.PulseStore, home: Path, now: float) -> bool:
+    """Whether today's cap on Pulse's messages is reached (pulse_hours.capped)."""
+    return hours.capped(pulse_store, report_zone(pulse_store, home, now), now)
+
+
+def chat_moved(home: Path) -> Any:
+    """``moved(profile, chat_id, since)`` for pulse_candidates.decide:
+    whether the chat had a message from the user or Hermes after ``since``."""
+    def moved(profile: str, chat_id: str, since: float) -> bool:
+        where = followup.home_for(home, profile)
+        if where is None:
+            return False
+        return bool(hermes.chat_messages(where, chat_id=chat_id, after_id=0, since=since, max_chars=1, limit=1))
+    return moved
+
+
+def _note_report(pulse_store: store.PulseStore, home: Path, now: float, decision: str) -> None:
+    """A scheduled report that didn't go (a quiet time, or the day's cap),
+    in the journal of silence, once per report time: only while its time
+    is recent and no report went since."""
+    try:
+        if not pulse_store.get("daily_report"):
+            return
+        zone = report_zone(pulse_store, home, now)
+        at, _previous = report.last_slot(now, zone, pulse_store.get("report_time"), report_looks(pulse_store, zone))
+        if now - at > REPORT_WINDOW_S or any(row["state"] == store.DELIVERED
+                                             for row in pulse_store.attempts_since(REPORT, at)):
+            return
+        local = datetime.fromtimestamp(at, zone)
+        silence.note(pulse_store, f"report:{local:%Y-%m-%d %H:%M}", decision=decision, text=f"Report at {local:%H:%M}",
+                     source=silence.REPORT, now=now, kind=REPORT)
+    except Exception:  # noqa: BLE001 — the journal is never worth a report
+        logger.debug("conduit_push: Pulse couldn't note a report it held", exc_info=True)
+
+
 def _report_due(pulse_store: store.PulseStore, home: Path, now: float) -> bool:
     if not pulse_store.get("daily_report"):
         return False
     zone = report_zone(pulse_store, home, now)
-    at, previous = report.last_slot(now, zone, pulse_store.get("report_time"))
+    at, previous = report.last_slot(now, zone, pulse_store.get("report_time"), report_looks(pulse_store, zone))
     if now - at > REPORT_WINDOW_S:
         return False
     if quiet.why(pulse_store, zone, at):

@@ -261,6 +261,13 @@ def register(ctx: Any) -> None:
         logger.info("pluk_notify: the answers' grace was not checked", exc_info=True)
     _register_call_tool(ctx)
     _register_progress_tool(ctx)
+    # Boards of cards in the chat (show_cards.py, Conduit's cards): the agent's pluk_show tool, the reply's text for others
+    try:
+        from . import show_cards
+
+        show_cards.register(ctx)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the pluk_show tool was not registered")
     # The user's task list (todos.py): the agent's pluk_todo tool, and the reminders the server sends at their time
     try:
         from . import todos

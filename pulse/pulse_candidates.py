@@ -1,5 +1,7 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_candidates.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
+# Changed for PLUK Island (docs/PLAN_VEILLE_2026-12-19.md lot 2): a subject the user dropped stays out (NEVER); a card
+# put away, rated not useful or ignored holds what's about the same thing unless something is new (``news_since``).
 """The report's candidate list (designs/pulse-learning.md, slice 1).
 
 A report used to be one hidden turn: the Pulse chat's model read the day and
@@ -42,6 +44,7 @@ from . import pulse_ledger as ledger
 from . import pulse_picks
 from . import pulse_prefs as prefs
 from . import pulse_report as report
+from . import pulse_silence as silence
 from . import pulse_store as store
 
 # What became of a candidate (the journal's ``decision``).
@@ -54,8 +57,13 @@ UNANSWERED = "unanswered"  # a remembered item the model was shown and said noth
 QUIETED = "quieted"  # picked, but what the user did with things like it keeps it out
 MUTED = "muted"  # its chat has a "not relevant" rule
 OFF = "off"  # its kind's level is off
+NEVER = "never"  # about a subject the user dropped for good (pulse_silence.never)
 DECISION_NAMES = {SURFACED: "picked", SKIPPED: "skipped", NOT_PICKED: "left out", OVER_LIMIT: "over limit",
-                  RESTING: "resting", UNANSWERED: "no answer", QUIETED: "quieted", MUTED: "muted", OFF: "kind off"}
+                  RESTING: "resting", UNANSWERED: "no answer", QUIETED: "quieted", MUTED: "muted", OFF: "kind off",
+                  NEVER: "dropped subject"}
+# The skip of one held by a card put away, rated not useful or ignored,
+# with nothing new since (still_open, news_since).
+NOTHING_NEW = "nothing_new"
 
 MEMORY, MODEL = "memory", "model"
 # A yearly date at a lead time (pulse_ahead, the look ahead's): always a floor.
@@ -638,13 +646,21 @@ def _line(value: Any, *, ref: Optional[int] = None) -> str:
 # Deciding ----------------------------------------------------------------------
 
 def decide(pulse_store: store.PulseStore, rows: list[dict], *, now: float, limit: int = MAX_ITEMS,
-           learned: Optional[prefs.Learned] = None, zone: Optional[tzinfo] = None) -> list[dict]:
+           learned: Optional[prefs.Learned] = None, zone: Optional[tzinfo] = None,
+           moved: Optional[Callable[[str, str, float], bool]] = None) -> list[dict]:
     """Decides every candidate, in place: a remembered item that rests
     (pulse_report.remembered_items) stays out, said something about or not,
     then ``route`` with what the store has learned (pulse_prefs), the nudge
     level, each kind's level, the "not relevant" rules, and in ``zone``
-    the night and the parts of the day "wrong time" closed (``time_cap``)."""
+    the night and the parts of the day "wrong time" closed (``time_cap``).
+    A row about a subject the user dropped (pulse_silence.never) is NEVER.
+    ``moved(profile, chat_id, since)``: whether a chat had a message since
+    then, for still_open's "unless something is new"."""
     resting = {item["id"]: why for item, why in report.remembered_items(pulse_store, now)[1]}
+    if silence.subjects(pulse_store):
+        for row in rows:
+            if row.get("decision") in (None, "", UNANSWERED) and silence.never(pulse_store, row.get("text")):
+                row.update(decision=NEVER, skip="never")
     for row in rows:
         if row.get("decision") in (None, "", UNANSWERED) and row["origin"] == MEMORY and row["item_id"] in resting:
             row.update(decision=RESTING, skip=resting[row["item_id"]])
@@ -695,7 +711,8 @@ def decide(pulse_store: store.PulseStore, rows: list[dict], *, now: float, limit
             pulse_picks.count(pulse_store, now, ["left_out:plain"] + ([f"left_out:plain:{failed}"] if failed else []))
     once_each(rows)
     open_cards: dict[int, list[int]] = {}
-    held = still_open(pulse_store, [row for row in rows if id(row) not in deliberate], now, closing, open_cards)
+    held = still_open(pulse_store, [row for row in rows if id(row) not in deliberate], now, closing, open_cards,
+                      moved=moved)
     for row in held:
         open_cards.setdefault(id(row), [])
     for key, card in held_for.items():
@@ -731,7 +748,8 @@ def _due_today(pulse_store: store.PulseStore, row: dict, card_id: int, now: floa
 
 
 def still_open(pulse_store: store.PulseStore, rows: Sequence[dict], now: float,
-               closing: Collection[int] = (), found_cards: Optional[dict[int, list[int]]] = None) -> list[dict]:
+               closing: Collection[int] = (), found_cards: Optional[dict[int, list[int]]] = None,
+               moved: Optional[Callable[[str, str, float], bool]] = None) -> list[dict]:
     """The rows about something whose card is still open (a remembered item
     by its id, a phone reminder or calendar entry by its ref): on the Pulse
     screen, held for the brief or a place, or resting with Not now, not
@@ -744,7 +762,13 @@ def still_open(pulse_store: store.PulseStore, rows: Sequence[dict], now: float,
     person or thing on the same day (same_subject). ``closing``: cards a
     pick in the same report closes (pulse_picks.closed_in), which say
     nothing still. ``found_cards``, when given, is filled with each row
-    returned (by ``id``) -> the ids of the open cards that say it."""
+    returned (by ``id``) -> the ids of the open cards that say it.
+    Unless something is new (PLUK Island, lot 2): a card the user put away
+    for good, rated not useful, or left untouched for prefs.IGNORED_S holds
+    a row about the same thing (``about_same``, whatever its words) until a
+    new date, a new message in its chat (``moved``) or a new state of its
+    remembered item says otherwise (``news_since``); such a row's skip is
+    NOTHING_NEW. Never a floor, nor one the user asked for."""
     about = lambda row: (row["item_id"] if row["origin"] == MEMORY and row.get("item_id") is not None else None,
                          str(row.get("ref") or "") if str(row.get("ref") or "").startswith((REMINDER, EVENT)) else "")
     keys = [about(row) for row in rows]
@@ -763,6 +787,7 @@ def still_open(pulse_store: store.PulseStore, rows: Sequence[dict], now: float,
     # dealt with it (Eric, 2026-11-08: the audit cron card, Done on Friday,
     # back on Saturday). Not on its due day either.
     closed = pulse_store.closed_cards_on(topics, now - SAID_WINDOW_S)
+    stale = _stale_cards(pulse_store, worded, closed, now)
     by_item: dict[int, list[dict]] = {}
     by_ref: dict[str, list[dict]] = {}
     for card in cards:
@@ -789,6 +814,12 @@ def still_open(pulse_store: store.PulseStore, rows: Sequence[dict], now: float,
             if not found and any(was(card) and said_alike(card, text) for card in closed):
                 out.append(row)
                 continue
+            if not found and not floor(row, now) and row.get("asked") is not True:
+                gone = [card for card in stale if was(card) and about_same(_card_words(card), text)]
+                if gone and not any(news_since(pulse_store, row, card, moved) for card in gone):
+                    row["skip"] = row.get("skip") or NOTHING_NEW
+                    out.append(row)
+                    continue
         if not found:
             continue
         if due_again(row, max(card["created_at"] for card in found), now, due=_due_point(pulse_store, row)):
@@ -797,6 +828,72 @@ def still_open(pulse_store: store.PulseStore, rows: Sequence[dict], now: float,
         if found_cards is not None:
             found_cards[id(row)] = [int(card["id"]) for card in found]
     return out
+
+
+def _card_words(card: dict) -> str:
+    return " ".join(part for part in (str(card.get("title") or ""), str(card.get("news") or "")) if part)
+
+
+def _stale_cards(pulse_store: store.PulseStore, open_cards: Sequence[dict], closed: Sequence[dict],
+                 now: float) -> list[dict]:
+    """Of ``closed``, the cards put away for good or rated not useful (not
+    those only marked done: done word for word stays still_open's rule);
+    of ``open_cards``, those left untouched for prefs.IGNORED_S: no thumb,
+    no Do it, never put to rest."""
+    away = [card for card in closed
+            if (card.get("dismissed_at") is not None and card.get("rest_until") is None)
+            or (card.get("rating") == "down" and card.get("reason") != "wrong_time")]
+    old = [card for card in open_cards if float(card["created_at"]) <= now - prefs.IGNORED_S
+           and not card.get("rating") and card.get("dismissed_at") is None and card.get("rest_until") is None]
+    acting = pulse_store.acted_at([int(card["id"]) for card in old]) if old else {}
+    return away + [card for card in old if int(card["id"]) not in acting]
+
+
+def about_same(said: str, text: str) -> bool:
+    """Whether ``text`` is about the same thing as a card that ``said``,
+    whatever day each gives (``same_subject`` without its day): the same
+    people (none the card doesn't name, its first name first) and a plain
+    word in common that isn't a verb like "send"; naming no one, two plain
+    words in common."""
+    names_a, _days_a, _dates_a, words_a = _marks(said)
+    names_b, _days_b, _dates_b, words_b = _marks(text)
+    names_a, names_b = [n for n in names_a if n not in words_b], [n for n in names_b if n not in words_a]
+    if names_b and names_a:
+        return set(names_b) <= set(names_a) and names_b[0] == names_a[0] and bool((words_a & words_b) - _VERBS)
+    if names_b:
+        return False
+    return len((set(names_a) | words_a) & words_b) >= 2
+
+
+def news_since(pulse_store: store.PulseStore, row: dict, card: dict,
+               moved: Optional[Callable[[str, str, float], bool]] = None) -> bool:
+    """Whether something is new about ``row`` since ``card`` (the user's
+    last word on it: put away, rated, or the card itself): a date the card
+    didn't give (a day of the month, a weekday or month, or a due time a
+    day apart), a message in the row's chat since (``moved``; None can't
+    tell), or its remembered item recorded again since."""
+    since = max(float(card.get(key) or 0) for key in ("created_at", "updated_at", "dismissed_at", "rated_at"))
+    _n, days_a, dates_a, _w = _marks(_card_words(card))
+    _n, days_b, dates_b, _w = _marks(str(row.get("text") or ""))
+    if (days_b - days_a) or (dates_b - dates_a):
+        return True
+    due = row.get("due_at")
+    if isinstance(due, (int, float)) and not isinstance(due, bool):
+        was = pulse_store.card_candidate(int(card["id"]))
+        before = was.get("due_at") if was else None
+        if isinstance(before, (int, float)) and abs(float(due) - float(before)) >= DUE_AGAIN_S:
+            return True
+    if row.get("origin") == MEMORY and row.get("item_id") is not None:
+        item = pulse_store.item(row["item_id"])
+        if item is not None and float(item.get("valid_from") or 0) > since:
+            return True
+    chat = str(row.get("chat_id") or "")
+    if chat and moved is not None:
+        try:
+            return bool(moved(str(row.get("profile") or ""), chat, since))
+        except Exception:  # noqa: BLE001 — a chat that can't be read says nothing new
+            return False
+    return False
 
 
 def said_alike(card: dict, text: str) -> bool:

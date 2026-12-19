@@ -1,5 +1,6 @@
 # Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, pulse_hours.py).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
+# Changed for PLUK Island: a cap on what Pulse sends in a day, every kind together (daily_push_cap).
 """When Pulse may push (designs/pulse-right-time.md).
 
 Eric (2026-10-26): "The same reminder might be incredibly useful at 9 AM and
@@ -258,6 +259,48 @@ def timing(pulse_store: Any, zone: tzinfo, now: float, *, brief_at: float, close
     if urgent or (due_end is not None and now < due_end <= comes):
         return Timing(NOW, held_by=held_by, cant_wait=True)
     return Timing(action, until=target if action == HOLD else None, held_by=held_by)
+
+
+# The daily cap (PLUK Island, docs/PLAN_VEILLE_2026-12-19.md lot 1): at most
+# this many of Pulse's messages a day (from local midnight), every kind
+# together: reports, the brief, follow-ups and reminders, and what comes up at
+# a place. Once it's reached, a report waits for the next day, a follow-up's
+# push is held for the morning brief (CAPPED) and a place's pick waits for the
+# next time. The brief always goes, since it carries what was held, and so
+# does what can't wait (urgent news, a reminder the user asked for): both
+# count. None for no cap.
+CAP_SETTING = "daily_push_cap"
+DEFAULT_CAP = 6
+MIN_CAP, MAX_CAP = 1, 50
+CAP_KINDS = ("report", "brief", "followup", "moment")
+CAPPED = "cap"
+
+
+def daily_cap(pulse_store: Any) -> Optional[int]:
+    value = pulse_store.get(CAP_SETTING)
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and MIN_CAP <= value <= MAX_CAP:
+        return value
+    return DEFAULT_CAP  # hand-edited into something else
+
+
+def sent_today(pulse_store: Any, zone: tzinfo, now: float) -> int:
+    """How many of Pulse's messages went today, or are on their way: the
+    attempts since local midnight that Hermes didn't refuse or fail."""
+    from . import pulse_store as store
+
+    local = datetime.fromtimestamp(now, zone)
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    gone = (store.REFUSED, store.NOT_ADMITTED, store.FAILED)
+    return sum(1 for kind in CAP_KINDS for row in pulse_store.attempts_since(kind, start)
+               if row.get("state") not in gone)
+
+
+def capped(pulse_store: Any, zone: tzinfo, now: float) -> bool:
+    """Whether today's cap (``daily_cap``) is reached."""
+    cap = daily_cap(pulse_store)
+    return cap is not None and sent_today(pulse_store, zone, now) >= cap
 
 
 def push_cap(pulse_store: Any, zone: tzinfo, now: float, *, brief_at: float, closed: Collection[str] = (),
