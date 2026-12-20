@@ -62,6 +62,10 @@ them. Nothing new listens on the network.
                               the result sealed for this plugin (sealing.seal_result), opened only when the agent reads it
     POST /rotate    {device_id, have: [kids], confirm?, proof?, t?}: the phone speaks version 2 of the seal; the next key
                     is offered sealed with the current one when it is due (store.Store.rotate)
+    POST /matrix/notify  the user's Matrix server says a message should ring a phone (through the proxy, with this
+                    plugin's gateway key as bearer token, the only credential the route takes): the phone named gets
+                    the message's ids, sealed (matrix_push.py); never its text
+    GET  /matrix/push    whether this host can be the Matrix push gateway, and the path the app registers
     POST /answer    deny one waiting approval (the "Deny" button of a notification), or allow it once ("Approve",
                     after Conduit 0.216): only with the whole command the notification showed, the same as the one
                     waiting, and only a short one; the phone asks for its unlock (fingerprint or code) before sending.
@@ -97,7 +101,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "matrix_push")})
 
 
 lib = _library()
@@ -112,6 +116,7 @@ router.include_router(lib.quick_commands_api.router)
 router.include_router(lib.board_pins_api.router)
 # Pairing the PC with the phone (pairing.py): the claim route accepts the pairing secret, and only that
 PAIRING_READY = lib.pairing.register()
+MATRIX_PUSH_READY = lib.matrix_push.register(lib.store.data_dir())
 
 MAX_BODY = 16 * 1024
 # The whole plugin, as base64 in JSON.
@@ -125,7 +130,7 @@ try:
 except Exception:  # noqa: BLE001
     pass
 # Generous for an app, tight for a loop gone wrong: per route, for the whole Dashboard.
-_LIMITS = {"pair": (20, 600.0), "test": (6, 60.0), "read": (240, 60.0), "answer": (60, 60.0), "voice": (30, 60.0), "update": (6, 600.0)}
+_LIMITS = {"pair": (20, 600.0), "test": (6, 60.0), "read": (240, 60.0), "answer": (60, 60.0), "voice": (30, 60.0), "update": (6, 600.0), "matrix": (600, 60.0)}
 _hits: dict[str, list[float]] = {}
 _hits_lock = threading.Lock()
 
@@ -1191,3 +1196,39 @@ async def post_answer(request: Request, response: Response) -> Dict[str, Any]:
     reason = lib.events.clean(body.get("reason"), 500)
     handled = await asyncio.to_thread(deny_here, entry, reason, choice)
     return {"ok": True, "handled": bool(handled), "why": "" if handled else "elsewhere"}
+
+# ------------------------------------------------------------ the Matrix server's push gateway (matrix_push.py)
+
+
+@router.get("/matrix/push")
+async def get_matrix_push(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    return {"ready": bool(MATRIX_PUSH_READY) and lib.sealing.available(), "path": lib.matrix_push.GATEWAY_PATH}
+
+
+@router.post("/matrix/notify")
+async def post_matrix_notify(request: Request, response: Response) -> Dict[str, Any]:
+    """The spec's push gateway call. Answers {rejected: [pushkeys]} with the pushkeys no paired phone has, so the
+    Matrix server forgets those pushers; a call that is not a notification is answered empty."""
+    _no_store(response)
+    _limited("matrix")
+    if not lib.matrix_push.key_ok(lib.store.data_dir(), lib.pairing.bearer(request)):
+        raise HTTPException(status_code=401, detail="The gateway key is required")
+    body = await _body(request)
+    note = lib.matrix_push.parse(body)
+    if note is None:
+        return {"rejected": []}
+
+    def send() -> list:
+        store = lib.store.Store()
+        known = store.devices()
+        rejected = [key for key in note["devices"] if key not in known]
+        now = time.time()
+        for key in note["devices"]:
+            if key in known:
+                event = lib.matrix_push.event_of(note, now, lib.events.event_id("mx", note.get("event") or "", key, int(now * 1000)))
+                lib.delivery.deliver(event, store=store, only_device=key)
+        return rejected
+
+    rejected = await asyncio.to_thread(send)
+    return {"rejected": rejected}
