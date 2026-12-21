@@ -61,7 +61,14 @@ DEVICE_NAME = "PLUK - lecture pour ton agent"
 
 # Where a chat may read: the app and the desktop (show_cards.MARKED_PLATFORMS); never a messaging gateway, where the
 # chat's history lives on another service.
-APP_PLATFORMS = frozenset(("", "tui", "desktop", "dashboard", "web", "webui", "api_server"))
+# Where the messages are never read: Hermes' messaging gateways (an outside app sees the chat) and scheduled runs. Any
+# other origin is the user's own app or Hermes' own screens. A list of allowed names refused the chats the phone app opens
+# itself, whose label is the app's own.
+GATEWAY_PLATFORMS = frozenset((
+    "telegram", "discord", "whatsapp", "signal", "slack", "matrix", "mattermost", "email", "sms", "homeassistant",
+    "dingtalk", "feishu", "wecom", "weixin", "wechat", "qqbot", "bluebubbles", "imessage", "webhook", "line", "teams",
+    "cron", "kanban", "x", "twitter", "instagram", "messenger",
+))
 
 _ROOM = re.compile(r"^![\x21-\x7e]{1,254}\Z")
 _USER = re.compile(r"^@[a-z0-9._=\-/+]{1,200}:[A-Za-z0-9.\-:\[\]]{1,255}\Z")
@@ -422,8 +429,8 @@ def _checked(profile: str, session_id: Any, folder: Optional[Path]) -> dict[str,
         raise AgentError(403, "Ce chat n'a pas d'identifiant : la lecture n'y est pas permise.")
     with _lock:
         platform = _platforms.get(session_id, "")
-    if platform not in APP_PLATFORMS:
-        raise AgentError(403, "Les messages se lisent seulement dans un chat de l'app PLUK, pas ici.")
+    if platform in GATEWAY_PLATFORMS:
+        raise AgentError(403, "Les messages se lisent seulement dans un chat de l'app PLUK, pas depuis " + platform + ".")
     return t
 
 
@@ -664,9 +671,26 @@ SCHEMAS = {
 }
 
 
-def _handler(tool: str, profile: str) -> Callable[..., str]:
+# Said after every refusal: an agent refused once went looking through files and the terminal for another way in.
+STOP_LOOKING = (" N'essaie aucun autre moyen de lire ces messages (fichiers, terminal, base de données) : dis simplement "
+                "à l'utilisateur ce qui bloque.")
+
+
+def _calling_profile(fallback: str) -> str:
+    """The profile this call runs in, read at call time from its Hermes home (one process may carry several profiles'
+    loads of this module, so a load-time name is not enough; Hermes gives the plugin context no profile name)."""
+    try:
+        from .pulse.session_titles import current_profile
+
+        return current_profile(fallback)
+    except Exception:  # noqa: BLE001
+        return fallback
+
+
+def _handler(tool: str, loaded_as: str) -> Callable[..., str]:
     def handle(args: Any = None, session_id: Any = None, **_: Any) -> str:
         args = args if isinstance(args, dict) else {}
+        profile = _calling_profile(loaded_as)
         try:
             if tool == TOOL_LIST:
                 return list_allowed(profile, session_id)
@@ -674,7 +698,7 @@ def _handler(tool: str, profile: str) -> Callable[..., str]:
                 return read(args.get("conversation"), profile, session_id)
             return draft(args.get("conversation"), args.get("text"), profile, session_id)
         except AgentError as error:
-            return str(error)
+            return str(error) + STOP_LOOKING
         except Exception:  # noqa: BLE001 - a tool never raises
             return "La messagerie n'a pas répondu ; réessaie plus tard."
 
@@ -683,7 +707,7 @@ def _handler(tool: str, profile: str) -> Callable[..., str]:
 
 def register(ctx: Any) -> bool:
     """The three tools, for this profile, and the turn hook that says where a chat comes from."""
-    profile = str(getattr(ctx, "profile_name", None) or "default")
+    profile = _calling_profile(str(getattr(ctx, "profile_name", None) or "default"))
     try:
         ctx.register_hook("pre_llm_call", lambda **kw: turn_from(kw.get("session_id"), kw.get("platform")))
     except Exception:  # noqa: BLE001
