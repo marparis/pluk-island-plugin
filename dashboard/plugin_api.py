@@ -66,6 +66,13 @@ them. Nothing new listens on the network.
                     plugin's gateway key as bearer token, the only credential the route takes): the phone named gets
                     the message's ids, sealed (matrix_push.py); never its text
     GET  /matrix/push    whether this host can be the Matrix push gateway, and the path the app registers
+    GET  /matrix/agent   the agent that reads the allowed conversations: linked or not, which agent, the depth, the
+                         Brief summary, the allowed list (matrix_agent.py); never the session's token
+    POST /matrix/agent/link, /unlink, /settings, /allow, /revoke   linking it (a single-use login token or the password,
+                         used once), choosing, allowing one conversation, taking everything back
+    GET  /matrix/agent/drafts, POST /matrix/agent/drafts/done   its drafts, and one sent or refused
+    GET  /matrix/agent/log, POST /matrix/agent/log/clear         what it read (never the messages)
+    GET  /matrix/agent/brief  the day's count per allowed conversation, for the Brief (no model)
     POST /answer    deny one waiting approval (the "Deny" button of a notification), or allow it once ("Approve",
                     after Conduit 0.216): only with the whole command the notification showed, the same as the one
                     waiting, and only a short one; the phone asks for its unlock (fingerprint or code) before sending.
@@ -101,7 +108,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "matrix_push")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "matrix_push", "matrix_agent")})
 
 
 lib = _library()
@@ -1232,3 +1239,113 @@ async def post_matrix_notify(request: Request, response: Response) -> Dict[str, 
 
     rejected = await asyncio.to_thread(send)
     return {"rejected": rejected}
+
+
+# ------------------------------------------------------------ the agent that reads the allowed conversations
+# matrix_agent.py (docs/PLAN_AGENT_CONVERSATIONS.md): the app links it, chooses the agent, allows conversations one
+# by one; the agent's tools read only those, and every other tool is refused in the chat that read them.
+
+def _agent_call(work):
+    try:
+        return work()
+    except lib.matrix_agent.AgentError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+
+
+@router.get("/matrix/agent")
+async def get_matrix_agent(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, **await asyncio.to_thread(lib.matrix_agent.state)}
+
+
+@router.post("/matrix/agent/link")
+async def post_matrix_agent_link(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("pair")
+    body = await _body(request)
+    out = await asyncio.to_thread(lambda: _agent_call(lambda: lib.matrix_agent.link(
+        body.get("homeserver"), body.get("user"), login_token=body.get("login_token"), password=body.get("password"))))
+    body.clear()  # the password, if any, goes no further
+    return {"ok": True, **out}
+
+
+@router.post("/matrix/agent/unlink")
+async def post_matrix_agent_unlink(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    return {"ok": True, **await asyncio.to_thread(lib.matrix_agent.unlink)}
+
+
+@router.post("/matrix/agent/settings")
+async def post_matrix_agent_settings(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    return {"ok": True, **await asyncio.to_thread(lambda: _agent_call(lambda: lib.matrix_agent.set_settings(
+        body.get("profile"), body.get("depth"), body.get("brief"))))}
+
+
+@router.post("/matrix/agent/allow")
+async def post_matrix_agent_allow(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    return {"ok": True, **await asyncio.to_thread(lambda: _agent_call(lambda: lib.matrix_agent.allow(
+        body.get("room"), body.get("allowed"), body.get("name"), body.get("network"), body.get("depth"), body.get("automated"))))}
+
+
+@router.post("/matrix/agent/revoke")
+async def post_matrix_agent_revoke(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    return {"ok": True, **await asyncio.to_thread(lib.matrix_agent.revoke_all)}
+
+
+@router.get("/matrix/agent/drafts")
+async def get_matrix_agent_drafts(response: Response, room: str = "") -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "drafts": await asyncio.to_thread(lambda: lib.matrix_agent.drafts(room or None))}
+
+
+@router.post("/matrix/agent/drafts/done")
+async def post_matrix_agent_draft_done(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    ident = body.get("id")
+    if not isinstance(ident, str) or not ident or len(ident) > 40:
+        raise HTTPException(status_code=400, detail="id must be a draft's id")
+    await asyncio.to_thread(lambda: lib.matrix_agent.drop_drafts(ident=ident))
+    return {"ok": True}
+
+
+@router.get("/matrix/agent/log")
+async def get_matrix_agent_log(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "items": await asyncio.to_thread(lib.matrix_agent.log)}
+
+
+@router.post("/matrix/agent/log/clear")
+async def post_matrix_agent_log_clear(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    await asyncio.to_thread(lib.matrix_agent.clear_log)
+    return {"ok": True}
+
+
+@router.get("/matrix/agent/brief")
+async def get_matrix_agent_brief(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, **await asyncio.to_thread(lambda: _agent_call(lib.matrix_agent.brief))}
+
+
+@router.get("/matrix/agent/session")
+async def get_matrix_agent_session(response: Response, session_id: str = "") -> Dict[str, Any]:
+    """Whether this chat read messages: the app then treats it as incognito (deleted when left)."""
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, "messages": await asyncio.to_thread(lambda: lib.matrix_agent.is_messages_chat(session_id))}

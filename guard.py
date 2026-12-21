@@ -363,6 +363,15 @@ def register(ctx: Any) -> None:
                 return kept
         except Exception:  # noqa: BLE001
             pass
+        # A chat that read the user's messages has only the messages tools (matrix_agent.py, rule 4)
+        try:
+            from . import matrix_agent
+
+            only = matrix_agent.before(kwargs.get("session_id"), kwargs.get("tool_name"))
+            if only is not None:
+                return only
+        except Exception:  # noqa: BLE001
+            pass
         try:
             return guard.before(kwargs.get("session_id"), kwargs.get("tool_name"), kwargs.get("args"),
                                 kwargs.get("conversation_id"))

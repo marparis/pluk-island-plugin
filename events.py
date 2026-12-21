@@ -51,6 +51,8 @@ SECRET_NEEDS = ("sudo", "secret", "unlock", "code", "login")
 PHONE_ASK = "phone.ask"
 # A message of the user's Matrix server should ring the phone (matrix_push.py): its ids only, never its text.
 MATRIX = "matrix.message"
+# A draft of the agent that reads the allowed conversations (matrix_agent.py): its room, its id, never its text
+MATRIX_DRAFT = "matrix.draft"
 MAX_NOTE_LINES = 4
 
 # What a device may ask not to receive. Requests always go.
@@ -230,7 +232,7 @@ def fit(event: dict[str, Any], maximum: int = MAX_EVENT_BYTES) -> dict[str, Any]
 def wants(kinds: Any, event: dict[str, Any]) -> bool:
     """Whether a device whose settings are [kinds] receives [event]. Requests, their end and tests always go."""
     kind = event.get("type")
-    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP, FORM, FORM_CLOSED, PHONE_ASK, MATRIX):
+    if kind in (APPROVAL, QUESTION, RESOLVED, TEST, CALL, TODO, WIDGET, SEEN, RECAP, FORM, FORM_CLOSED, PHONE_ASK, MATRIX, MATRIX_DRAFT):
         return True  # a reminder is one the user set: that was the choice  # a call only exists when the user turned calls on: that was the choice
     chosen = set(kinds) if isinstance(kinds, (list, tuple, set)) else set(OPTIONAL_KINDS)
     if kind == REPLY:

@@ -261,6 +261,13 @@ def register(ctx: Any) -> None:
         logger.info("pluk_notify: the answers' grace was not checked", exc_info=True)
     _register_call_tool(ctx)
     _register_progress_tool(ctx)
+    # The messages of the conversations the user allows, for the one agent chosen (matrix_agent.py)
+    try:
+        from . import matrix_agent
+
+        matrix_agent.register(ctx)
+    except Exception:  # noqa: BLE001
+        logger.warning("pluk_notify: the messages tools were not registered", exc_info=True)
     # Boards of cards in the chat (show_cards.py, Conduit's cards): the agent's pluk_show tool, the reply's text for others
     try:
         from . import show_cards
