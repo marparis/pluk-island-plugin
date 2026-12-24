@@ -305,9 +305,20 @@ def normalize_questions(args: Any) -> list[dict[str, Any]]:
 
 
 def is_silent_response(value: Any) -> bool:
-    """True for Hermes' no-notification sentinel: a reply that is "[SILENT]", or that starts with it, as a scheduled job
-    answers when it has nothing to tell ("[SILENT] No changes"). Nobody is notified of such a reply."""
-    return isinstance(value, str) and value.lstrip().casefold().startswith("[silent]")
+    """True for Hermes' no-notification sentinel, as its cron lane reads it (gateway.response_filters): "[SILENT]" (or a
+    bare SILENT / NO_REPLY / NO REPLY) as the whole reply or alone on its first or last line, or "[SILENT]" opening it
+    ("[SILENT] No changes"). Also a reply that ends with "[SILENT]" ("Nothing new today. [SILENT]", the user's crons,
+    24 December). Nobody is notified of such a reply. A mention in the middle of a sentence is not one."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    text = value.strip().casefold()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if text.startswith("[silent]") or text.rstrip(" .!*_`").endswith("[silent]"):
+        return True
+    return any(line.strip(" .!*_`") in _SILENCE_WORDS for line in (lines[0], lines[-1]))
+
+
+_SILENCE_WORDS = frozenset({"[silent]", "silent", "no_reply", "no reply", "[no_reply]"})
 
 
 _FENCE = re.compile(r"^\s{0,3}(```|~~~)")
