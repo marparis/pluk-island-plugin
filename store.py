@@ -466,7 +466,9 @@ class Store:
                 # what agents send of themselves (unasked.py), the reminder before each event (event_reminders.py),
                 # the calls of the day, and the user's time zone (the app's), for all of these
                 "daily_limit": unasked.limit_of(value.get("daily_limit")), "quiet": unasked.quiet_of(value.get("quiet")),
-                "event_reminders": value.get("event_reminders") is True, "zone": unasked.zone_of(value.get("zone")),
+                "event_reminders": value.get("event_reminders") is True,
+                # a scheduled job filed in Hermes' Inbox still tells the phone, unless the user turned that off (0.13.1)
+                "inbox_push": value.get("inbox_push") is not False, "zone": unasked.zone_of(value.get("zone")),
                 "calls_day": str(value.get("calls_day") or ""), "calls_count": int(value.get("calls_count") or 0),
                 # the scheduled jobs that are watches (watches.py), and the agents not allowed to ring
                 "watches": _job_ids(value.get("watches")),
@@ -514,7 +516,8 @@ class Store:
     def set_calls(self, enabled: bool) -> None:
         self._write_settings(calls=bool(enabled))
 
-    def set_quiet(self, daily_limit: Any = None, quiet: Any = None, event_reminders: Any = None, zone: Any = None) -> None:
+    def set_quiet(self, daily_limit: Any = None, quiet: Any = None, event_reminders: Any = None, zone: Any = None,
+                  inbox_push: Any = None) -> None:
         """The user's quiet hours, daily limit of unasked pushes, event reminders and time zone (None: unchanged)."""
         changes: dict[str, Any] = {}
         if daily_limit is not None:
@@ -527,6 +530,8 @@ class Store:
             changes["quiet"] = unasked.quiet_of(quiet)
         if event_reminders is not None:
             changes["event_reminders"] = event_reminders is True
+        if inbox_push is not None:
+            changes["inbox_push"] = inbox_push is True
         if zone is not None and unasked.zone_of(zone):
             changes["zone"] = zone
         if changes:

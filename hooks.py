@@ -717,6 +717,10 @@ class Hooks:
         # a scheduled watch that found nothing says so, and nobody is told (unasked.py, after Redde)
         if scheduled and unasked.is_nothing_new(body):
             return
+        # a job whose result is filed in the Inbox: the user chooses whether it also tells the phone (on by default,
+        # as before; URGENT always goes)
+        if scheduled and not unasked.is_urgent(body) and self._filed_in_inbox(session_id) and not self._inbox_pushes():
+            return
         chat, thread = self._place() if platform == "telegram" else ("", "")
         ready = events.build(
             events.REPLY, identifier=events.event_id("response", turn_id or uuid.uuid4().hex, session_id), profile=self._profile(),
@@ -741,6 +745,27 @@ class Hooks:
         for old_ready, old_timer in overflow:
             _cancel(old_timer)
             self._enqueue(old_ready)
+
+    def _inbox_pushes(self) -> bool:
+        try:
+            return self._store().settings()["inbox_push"] is not False
+        except Exception:  # noqa: BLE001 - when it cannot be read, the push goes out as before
+            return True
+
+    @staticmethod
+    def _filed_in_inbox(session_id: str) -> bool:
+        """Whether this scheduled run's job delivers to Hermes' Inbox (``deliver`` names ``inbox``, alone or in a list).
+        False whenever it cannot be told: the push goes out as before."""
+        try:
+            job_id = watches.job_of(session_id)
+            if not job_id:
+                return False
+            from cron import jobs
+
+            deliver = (jobs.get_job(job_id) or {}).get("deliver")
+            return isinstance(deliver, str) and any(part.strip().lower() == "inbox" for part in deliver.split(","))
+        except Exception:  # noqa: BLE001 - a push never fails on this
+            return False
 
     def _after_scheduled(self, session_id: str, response: Any) -> None:
         """A scheduled run ended: a watch counts it (slows or pauses when it keeps finding nothing), and a goal's

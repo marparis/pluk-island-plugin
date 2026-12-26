@@ -380,7 +380,8 @@ async def get_settings(response: Response) -> Dict[str, Any]:
 
 def _shown_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "calls": settings["calls"], "ask_handoff": settings["ask_handoff"], "daily_limit": settings["daily_limit"],
-            "quiet": settings["quiet"], "event_reminders": settings["event_reminders"], "calls_off": settings["calls_off"]}
+            "quiet": settings["quiet"], "event_reminders": settings["event_reminders"], "inbox_push": settings["inbox_push"],
+            "calls_off": settings["calls_off"]}
 
 
 @router.post("/settings")
@@ -390,9 +391,10 @@ async def post_settings(request: Request, response: Response) -> Dict[str, Any]:
     body = await _body(request)
     calls, ask = body.get("calls"), body.get("ask_handoff")
     limit, quiet, reminders, zone = body.get("daily_limit"), body.get("quiet"), body.get("event_reminders"), body.get("zone")
-    calls_off = body.get("calls_off")
-    if all(v is None for v in (calls, ask, limit, quiet, reminders, calls_off)) or any(v is not None and not isinstance(v, bool) for v in (calls, ask, reminders)):
-        raise HTTPException(status_code=400, detail="`calls`, `ask_handoff` and `event_reminders` must be true or false")
+    calls_off, inbox_push = body.get("calls_off"), body.get("inbox_push")
+    if (all(v is None for v in (calls, ask, limit, quiet, reminders, calls_off, inbox_push))
+            or any(v is not None and not isinstance(v, bool) for v in (calls, ask, reminders, inbox_push))):
+        raise HTTPException(status_code=400, detail="`calls`, `ask_handoff`, `event_reminders` and `inbox_push` must be true or false")
     if zone is not None and not isinstance(zone, str):
         raise HTTPException(status_code=400, detail="`zone` is a time zone's name")
 
@@ -402,7 +404,7 @@ async def post_settings(request: Request, response: Response) -> Dict[str, Any]:
             store.set_calls(calls)
         if ask is not None:
             store.set_ask_handoff(ask)
-        store.set_quiet(limit, quiet, reminders, zone)
+        store.set_quiet(limit, quiet, reminders, zone, inbox_push)
         if calls_off is not None:
             store.set_calls_off(calls_off)
         return store.settings()
