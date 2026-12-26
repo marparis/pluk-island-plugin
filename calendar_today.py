@@ -87,4 +87,43 @@ def read(start: str, end: str, *, runner=subprocess.run, now: float | None = Non
             _cache[key] = (stamp, answer)
             while len(_cache) > 16:
                 _cache.pop(next(iter(_cache)))
+    note_health(answer, stamp)
     return answer
+
+
+# How the reads went, for Pulse's "lost sight of your calendar" (pulse/pulse_access.py, after hermes-conduit-notifier
+# 0.293.0): when the last one worked, and how the latest went. Written when that changes, or once an hour at most.
+HEALTH_FILE = "calendar_health.json"
+HEALTH_REFRESH_S = 3600
+
+
+def note_health(answer: dict[str, Any], now: float) -> None:
+    state = "failed" if answer.get("failed") else ("ok" if answer.get("connected") else "disconnected")
+    try:
+        from .store import _exclusive, _read_json, _write_json, data_dir
+
+        folder = data_dir()
+        kept = _read_json(folder / HEALTH_FILE)
+        kept = kept if isinstance(kept, dict) else {}
+        if kept.get("last") == state and (state != "ok" or now - float(kept.get("ok_at") or 0) < HEALTH_REFRESH_S):
+            return
+        with _exclusive(folder / ".calendar_health_lock"):  # its own lock: a read may happen under the store's
+            kept = _read_json(folder / HEALTH_FILE)
+            kept = kept if isinstance(kept, dict) else {}
+            kept.update(last=state, last_at=now)
+            if state == "ok":
+                kept["ok_at"] = now
+            _write_json(folder / HEALTH_FILE, kept)
+    except Exception:  # noqa: BLE001 - a read never fails for this
+        pass
+
+
+def health() -> dict[str, Any]:
+    """{"last": "ok" | "failed" | "disconnected", "last_at", "ok_at"?}, or {} before any read."""
+    try:
+        from .store import _read_json, data_dir
+
+        kept = _read_json(data_dir() / HEALTH_FILE)
+    except Exception:  # noqa: BLE001
+        return {}
+    return kept if isinstance(kept, dict) else {}

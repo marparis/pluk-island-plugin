@@ -72,6 +72,7 @@ from . import pulse_learning as learning
 from . import pulse_ledger as ledger
 from . import pulse_memory as memory
 from . import pulse_places as places
+from . import pulse_prep as prep
 from . import pulse_picks
 from . import pulse_prefs as prefs
 from . import pulse_proposals as proposals
@@ -466,7 +467,7 @@ def push_copy(session_id: str, turn_id: Any, response: Any) -> dict[str, Any]:
     else:
         label, title = PUSH_TITLES.get(kind, ("response.ready", "Pulse"))
         copy = {"title_label": label, "title": title,
-                "body": brief.summary_line(response) if kind == BRIEF else response}
+                "body": brief.summary_line(response, _pushed_brief_items(attempt)) if kind == BRIEF else response}
     if attempt:
         return {**copy, **_push_how(attempt, copy["body"], picks or [])}
     if is_pulse_turn(session_id, turn_id):  # what it is can't be read, so its words stay home
@@ -848,6 +849,12 @@ def tick(now: Optional[float] = None) -> None:
     # Not now until a time that has come: the card comes back as new (one
     # about something still open after its chat is read, in _memory_run).
     followup.return_rested(pulse_store, now)
+    # One open card per remembered thing: items recorded twice are joined and
+    # an item's extra cards fold into one (notifier 94744e2).
+    try:
+        learning.fold_item_cards(pulse_store, now)
+    except Exception:  # noqa: BLE001 — the cards stay until the next pass
+        logger.exception("Pulse couldn't fold an item's extra cards")
     learning.drop_empty_turns(pulse_store)
     pulse_store.prune_cards(CARDS_KEEP, held_before=now - HELD_DAYS * 86400.0)
     pulse_store.prune_candidates(now - candidates.JOURNAL_DAYS * 86400.0)
@@ -948,18 +955,42 @@ def _turn_cards(pulse_store: store.PulseStore, home: Path, changed: list[dict], 
                 # Nothing brought up: no card, and no looking it up again.
                 _mark_turn_card(pulse_store, attempt)
                 continue
+            items = _brief_items(pulse_store, row) if row["kind"] == BRIEF else []
             card = turn is not None and learning.add_turn_card(
                 pulse_store, kind=row["kind"], chat_id=row["session_key"], chat_title=title, turn=turn,
                 level_name="push" if row["kind"] == BRIEF else "screen", why=TURN_WHY[row["kind"]], now=now,
                 brief=str(row["item_id"] or "") if row["kind"] == BRIEF else "", looked=looked,
-                look=_brief_look(pulse_store, row, turn, now) if row["kind"] == BRIEF else None)
+                look=_brief_look(pulse_store, row, turn, now, items) if row["kind"] == BRIEF else None,
+                text=brief.plain(turn.reply or "", items) if row["kind"] == BRIEF else None)
             if card:
                 _mark_turn_card(pulse_store, attempt)
         except (hermes.HermesUnreadable, sqlite3.Error):
             logger.debug("conduit_push: Pulse: no card for %s yet", row["tag"], exc_info=True)
 
 
-def _brief_look(pulse_store: store.PulseStore, row: dict, turn: Any, now: float) -> Optional[dict]:
+def _brief_items(pulse_store: store.PulseStore, row: dict) -> list[int]:
+    """The remembered items this brief's context listed (brief.ITEMS), which
+    its lines may name; none for an older brief (hermes-conduit-notifier 0.253.0)."""
+    listed = pulse_store.get(brief.ITEMS)
+    if not isinstance(listed, dict) or listed.get("item_id") != str(row["item_id"] or ""):
+        return []
+    return [value for value in listed.get("ids") or [] if isinstance(value, int) and not isinstance(value, bool)]
+
+
+def _pushed_brief_items(attempt: Optional[dict]) -> list[int]:
+    """The remembered items a brief being pushed listed, so its summary loses
+    a "#12" naming one; none when its store can't be read."""
+    if not attempt:
+        return []
+    try:
+        return _brief_items(open_store(), attempt)
+    except Exception:  # noqa: BLE001 — never breaks the hook
+        logger.debug("conduit_push: Pulse couldn't read the brief's items", exc_info=True)
+        return []
+
+
+def _brief_look(pulse_store: store.PulseStore, row: dict, turn: Any, now: float,
+                items: Sequence[int] = ()) -> Optional[dict]:
     """A brief's parts for its card, the held cards it brought counted
     (those still pending when it isn't settled yet)."""
     item_id = str(row["item_id"] or "")
@@ -968,7 +999,7 @@ def _brief_look(pulse_store: store.PulseStore, row: dict, turn: Any, now: float)
     if not held and isinstance(pending, dict) and pending.get("item_id") == item_id:
         held = len(pending.get("ids") or [])
     try:
-        look = brief.look(turn.reply or "", held)
+        look = brief.look(turn.reply or "", held, items)
         pulse_picks.count(pulse_store, now, ["shape:brief"] + (["brief:no_lines"] if not any(
             look["facts"]["counts"][key] for key in ("today", "open")) else []))
         return look
@@ -1211,10 +1242,24 @@ def _report_run(home: Path, chat_id: str, run: dict) -> None:
     the tick then sends the report. A list that fails is asked for once
     more; failing again, this report is skipped (``_send_report``)."""
     pulse_store = None
+    day = ""
+    spent = 0
+    over_memory_cap = False
     try:
         pulse_store = open_store(home)
         now = float(run["started_at"])
         zone = report_zone(pulse_store, home, now)
+        # The list is a model call too: on memory's daily budget, then on the reserve; with both spent, no report
+        # (hermes-conduit-notifier 0.255.4: a missing cap never means unlimited).
+        day = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
+        mem_used, mem_cap = _spent_today(pulse_store, "memory", day)
+        res_used, res_cap = _spent_today(pulse_store, "reserve", day)
+        over_memory_cap = mem_used >= mem_cap
+        if over_memory_cap and res_used >= res_cap:
+            logger.warning("conduit_push: Pulse: no report candidate list; the day's token and reserve budgets are "
+                           "spent (%d/%d memory, %d/%d reserve)", mem_used, mem_cap, res_used, res_cap)
+            pulse_store.swap(REPORT_RUN, run, {**run, "state": RUN_FAILED, "error": "daily_budget"})
+            return
         # Ratings reach the list through learning (pulse_prefs, in decide), not as text.
         gathered = report.gather(home, pulse_store, home_chat_id=chat_id, now=now, room=candidates.CONTEXT_BUDGET,
                                  extra=candidates.recent_section(pulse_store, zone, now), keyed=True, ratings=False,
@@ -1224,12 +1269,24 @@ def _report_run(home: Path, chat_id: str, run: dict) -> None:
                                            sooner=learning.report_lessons(pulse_store, learning.SOONER_LESSON))
         drawn = pulse_picks.drawn_types(home)
         room, found = candidates.REPLY_TOKENS, candidates.MAX_FOUND
+
+        def ask_candidates(instructions: str, text: str, schema: Optional[dict] = None) -> tuple[Any, int]:
+            nonlocal spent
+            try:
+                parsed, used_tokens = _memory_llm(instructions, text, purpose="pulse report", max_tokens=room,
+                                                  route=route, schema=schema, cut_off=candidates.CutOff)
+            except candidates.CutOff as cut:
+                spent += int(getattr(cut, "tokens", 0) or 0)
+                raise
+            spent += int(used_tokens or 0)
+            return parsed, used_tokens
+
         for tries in range(REPORT_LIST_TRIES):
             # The report is made from this list only (no free text to read back):
             # a list that fails is asked for once more.
             try:
-                rows, tokens = candidates.ask(functools.partial(
-                    _memory_llm, purpose="pulse report", max_tokens=room, route=route, cut_off=candidates.CutOff),
+                rows, tokens = candidates.ask(
+                    ask_candidates,
                     gathered, nudge=learning.nudge(pulse_store), note=report.note(pulse_store), lessons=lessons,
                     drawn=drawn, found=found)
                 break
@@ -1260,6 +1317,13 @@ def _report_run(home: Path, chat_id: str, run: dict) -> None:
         if not isinstance(error, Exception):
             raise  # an interpreter exit or the like: marked, and on its way
     finally:
+        if pulse_store is not None and day and spent > 0:
+            try:
+                pulse_store.add_daily_tokens("memory_today", day, spent)
+                if over_memory_cap:
+                    pulse_store.add_daily_tokens("reserve_today", day, spent)
+            except Exception:  # noqa: BLE001 — counting must never hide how the run ended
+                logger.debug("conduit_push: Pulse couldn't count the report list's tokens", exc_info=True)
         _wake.set()  # the next tick sends it now, not a whole TICK_S later
 
 
@@ -1371,8 +1435,11 @@ def _maybe_brief(pulse_store: store.PulseStore, home: Path, now: float) -> bool:
     if not pulse_store.swap(brief.CLAIM, held, [slot, attempt, now]):
         return False
     cards = pulse_store.held_cards(brief.MAX_CARDS)
-    context = brief.context(home, pulse_store, cards, home_chat_id=chat.chat_id, now=now, zone=zone)
+    listed: list[int] = []
+    context = brief.context(home, pulse_store, cards, home_chat_id=chat.chat_id, now=now, zone=zone,
+                            listed_out=listed)
     pulse_store.set(brief.PENDING, {"item_id": item_id, "ids": [card["id"] for card in cards]})
+    pulse_store.set(brief.ITEMS, {"item_id": item_id, "ids": listed})
     delivery.submit(pulse_store, _sender(pulse_store), kind=BRIEF,
                     chat_id=chat.chat_id, text=brief.text_for(context, report.note(pulse_store)), item_id=item_id,
                     attempt=attempt)
@@ -1447,10 +1514,11 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
         day = datetime.fromtimestamp(now, zone).strftime("%Y-%m-%d")
         used, cap = _spent_today(pulse_store, "memory", day)
         follow_used, follow_cap = _spent_today(pulse_store, "followup", day)
+        reserve_used, reserve_cap = _spent_today(pulse_store, "reserve", day)
         follows = bool(pulse_store.get("followups")) and follow_used < follow_cap
         # Do it is the user's own ask: its chat is read whatever follow-ups'
-        # switch or budget (at most a few reads per tap, MAX_CHECKS a run).
-        acts = bool(pulse_store.due_acts(now))
+        # switch or regular budget, on the finite daily reserve (notifier 0.255.4).
+        acts = reserve_used < reserve_cap and bool(pulse_store.due_acts(now))
         # Cards held for the morning brief are read again before it, on the
         # follow-up budget, whatever follow-ups' switch: they hold report
         # cards too, and a stale card shouldn't reach the brief either way.
@@ -1467,11 +1535,16 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
         # on the follow-up budget, whatever follow-ups' switch; with the
         # budget spent, the dates due still come up, in code's words.
         looks = ahead.due(pulse_store, zone, now, asked=pulse_store.take_request(ahead.REQUESTED))
+        # Getting ready for today's calendar entries (pulse_prep, after Conduit 0.293.0):
+        # in the morning after the look ahead, and in the evening for tomorrow's
+        # early ones, on what the look ahead leaves of the follow-up budget.
+        preps = prep.due(pulse_store, zone, now)
         # What waits for a place the user just got to (pulse_places): first,
-        # and whatever the budget, as Do it is: they asked for it there.
-        moments = followup.moment_due(pulse_store, now) if pulse_store.get("followups") else []
+        # on the finite daily reserve, as Do it is: they asked for it there.
+        moments = (followup.moment_due(pulse_store, now)
+                   if pulse_store.get("followups") and reserve_used < reserve_cap else [])
         if used >= cap and not follows and not acts and not holds and not rests and not founds and not looks \
-                and not moments:
+                and not moments and not preps:
             return  # `pulse status` says so
         # Read once, with the sources: a backfill this run finishes counts
         # for the profiles the run read, whatever the setting says by then.
@@ -1488,6 +1561,7 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
         acted: dict[str, int] = {}
         found: dict[str, int] = {}
         looked: dict[str, int] = {}
+        prepared: dict[str, int] = {}
         placed: dict[str, int] = {}
         try:
             if moments:
@@ -1495,10 +1569,11 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
                     followup.run(pulse_store, home, functools.partial(ask, purpose="pulse follow-up"), zone=zone,
                                  now=max(now, time.time()),
                                  still_leader=lambda: not stopped.is_set() and _leads(pulse_store),
-                                 budget=float("inf"), done=placed, only=moments)
+                                 budget=max(0, reserve_cap - reserve_used), done=placed, only=moments)
                 except Exception:  # noqa: BLE001 — each waits for the next time the user gets there
                     logger.warning("conduit_push: Pulse checks for a place failed", exc_info=True)
                 finally:
+                    reserve_used += placed.get("tokens", 0)
                     follow_used += placed.get("tokens", 0)
                     _count_checks(pulse_store, placed)
                 wake()  # what they decided to tell goes now, not at the next tick
@@ -1519,13 +1594,14 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
                                       budget=cap - used, done=done)
                 except Exception:  # noqa: BLE001 — the chats' items are kept already
                     logger.warning("conduit_push: Pulse memory couldn't read the inbox", exc_info=True)
-            if acts:
+            if acts and reserve_used < reserve_cap:
                 try:
                     followup.check_acts(pulse_store, home, functools.partial(ask, purpose="pulse follow-up"), zone=zone,
                                         now=max(now, time.time()),
                                         still_leader=lambda: not stopped.is_set() and _leads(pulse_store),
-                                        budget=float("inf"), done=acted)
+                                        budget=max(0, reserve_cap - reserve_used), done=acted)
                 finally:
+                    reserve_used += acted.get("tokens", 0)
                     _count_checks(pulse_store, acted)  # in the totals, not the follow-up day's budget
             if looks:
                 # Before the held checks: its cards count as just read, and
@@ -1540,6 +1616,17 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
                 finally:
                     follow_used += looked.get("tokens", 0)
                     _count_checks(pulse_store, looked)  # in the totals, as the held checks are
+            if preps:
+                try:
+                    prep.run(pulse_store, home, functools.partial(ask, purpose="pulse prep"), zone=zone,
+                             now=max(now, time.time()), slot=preps,
+                             still_leader=lambda: not stopped.is_set() and _leads(pulse_store),
+                             budget=follow_cap - follow_used, done=prepared)
+                except Exception:  # noqa: BLE001 — the entries' cards stay as they are
+                    logger.warning("pluk_notify: Pulse prep failed", exc_info=True)
+                finally:
+                    follow_used += prepared.get("tokens", 0)
+                    _count_checks(pulse_store, prepared)
             if holds or rests:
                 try:
                     if holds:
@@ -1563,7 +1650,7 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
                 # Memory expires week-old items as it reads; on a day it
                 # doesn't, they still mustn't be reminded of.
                 pulse_store.expire_items(due_before=now - memory.EXPIRE_S, now=now)
-                followup.schedule(pulse_store, now)
+                followup.schedule(pulse_store, now, zone)
                 followup.check_all_now(pulse_store, now)
                 followup.check_watches_now(pulse_store, now)
                 try:
@@ -1586,11 +1673,16 @@ def _memory_run(home: Path, home_chat_id: str, now: float, stopped: threading.Ev
                     checked["tokens"] = checked.get("tokens", 0) + found.get("tokens", 0)
         finally:
             # A run stopped by an unreadable state.db still spent its tokens.
+            # Added to what is stored, in one write each: two processes' runs never undo each other's count.
             if done.get("tokens"):
-                pulse_store.set("memory_today", {"day": day, "tokens": used + done["tokens"]})
-            if checked.get("tokens") or looked.get("tokens") or placed.get("tokens"):
-                # follow_used holds the look ahead's and the place checks' by now.
-                pulse_store.set("followup_today", {"day": day, "tokens": follow_used + checked.get("tokens", 0)})
+                pulse_store.add_daily_tokens("memory_today", day, done["tokens"])
+            followup_delta = (placed.get("tokens", 0) + looked.get("tokens", 0) + prepared.get("tokens", 0)
+                              + checked.get("tokens", 0))
+            if followup_delta:
+                pulse_store.add_daily_tokens("followup_today", day, followup_delta)
+            reserve_delta = placed.get("tokens", 0) + acted.get("tokens", 0)
+            if reserve_delta:
+                pulse_store.add_daily_tokens("reserve_today", day, reserve_delta)
             if done.get("chunks") or done.get("failed") or done.get("tokens"):
                 usage = pulse_store.get("memory_usage")
                 usage = usage if isinstance(usage, dict) else {}
@@ -1609,7 +1701,8 @@ def _count_checks(pulse_store: store.PulseStore, checked: dict[str, int]) -> Non
 
 
 def _spent_today(pulse_store: store.PulseStore, name: str, day: str) -> tuple[int, int]:
-    """Tokens ``name`` ("memory" or "followup") used on ``day``, and its daily cap."""
+    """Tokens ``name`` ("memory", "followup" or "reserve") used on ``day``, and its daily cap: a cap that is missing or
+    unreadable is the default one, never unlimited."""
     today = pulse_store.get(f"{name}_today")
     try:
         used = int(today.get("tokens", 0) or 0) if isinstance(today, dict) and today.get("day") == day else 0
@@ -1655,7 +1748,9 @@ def _memory_llm(instructions: str, text: str, purpose: str = "pulse memory",
     usage = getattr(result, "usage", None)
     parsed = getattr(result, "parsed", None)
     if parsed is None and _log_unread(result, purpose, max_tokens) and cut_off is not None:
-        raise cut_off(f"the reply ran out of room ({max_tokens} tokens)")
+        err = cut_off(f"the reply ran out of room ({max_tokens} tokens)")
+        err.tokens = int(getattr(usage, "total_tokens", 0) or 0)  # spent all the same
+        raise err
     return parsed, int(getattr(usage, "total_tokens", 0) or 0)
 
 

@@ -17,7 +17,9 @@ phone's calendar) is refused, as Conduit refuses it on a host where no phone sha
     POST /pulse/feed/seen       {"ids": [n...] | null}
     POST /pulse/rate            {"card": n, "rating": "up"|"down", "reason"?}
     POST /pulse/done            {"card": n, "done": bool}
-    POST /pulse/dismiss         {"card": n, "dismissed": bool, "until"?}
+    POST /pulse/dismiss         {"card": n, "dismissed": bool, "until"?: "half_hour"|"later_today"|"tomorrow"|"next_week"}
+    POST /pulse/brief_line      {"card": n, "item": m, "mark": "done"|"rest"|null}: Done or Not now on a morning
+                                brief's line about remembered item m, null is Undo (after Conduit 0.253.0)
     POST /pulse/acted           {"card": n, "chat"?: {"profile", "id"}, "new_chat"?: bool}
     GET  /pulse/learned         what ratings taught it
     POST /pulse/learned/undo    {"id": n}
@@ -37,6 +39,7 @@ lacks what Pulse needs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
 import logging
@@ -81,6 +84,13 @@ def _home() -> Any:
     return get_hermes_home()
 
 
+def _acted(action: Callable[[Any, Any, Any], Any], control: Any, store: Any, home: Any) -> Any:
+    """One answer over one store connection (pulse_store.one_connection, after hermes-conduit-notifier 0.343.14):
+    the Pulse page no longer waits on dozens of connections while Hermes is busy."""
+    with getattr(store, "one_connection", contextlib.nullcontext)():
+        return action(control, store, home)
+
+
 def _call(action: Callable[[Any, Any, Any], Any], reads_only: bool = False) -> Any:
     """``reads_only``: an action that writes nothing on a host that never turned Pulse on, answered there from a
     scratch store (so a host that never turned Pulse on keeps no file)."""
@@ -90,8 +100,8 @@ def _call(action: Callable[[Any, Any, Any], Any], reads_only: bool = False) -> A
     try:
         if reads_only and not (Path(home) / pulse.store.DB_NAME).exists():
             with tempfile.TemporaryDirectory() as scratch:
-                return action(control, pulse.open_store(Path(scratch)), home)
-        return action(control, pulse.open_store(home), home)
+                return _acted(action, control, pulse.open_store(Path(scratch)), home)
+        return _acted(action, control, pulse.open_store(home), home)
     except control.Refused as refused:
         # 409 with the reason's code, so the app words it; "invalid" is the caller's mistake.
         raise HTTPException(status_code=400 if refused.code == "invalid" else 409,
@@ -262,6 +272,19 @@ async def post_pulse_dismiss(request: Request, response: Response) -> Dict[str, 
         return {"changed": changed, "rest_until": card.get("rest_until") if card else None}
 
     return await _route(action, reads_only=True)
+
+
+@router.post("/pulse/brief_line")
+async def post_pulse_brief_line(request: Request, response: Response) -> Dict[str, Any]:
+    """{"card": n, "item": m, "mark": "done"|"rest"|null}: Done or Not now on a morning brief's line about remembered
+    item m (one its look's today_items or open_items names), or Undo with null: Done closes the item, Not now keeps it
+    out of the brief and the report for a week: {"changed": bool} (hermes-conduit-notifier 0.253.0, MIT)."""
+    _no_store(response)
+    body = await _body(request)
+    if "mark" not in body:  # a body without it changes nothing
+        raise HTTPException(status_code=400, detail={"code": "invalid", "field": "mark"}, headers=NO_STORE)
+    return await _route(lambda control, store, home: {"changed": control.brief_line(
+        store, body.get("card"), body.get("item"), body.get("mark"))}, reads_only=True)
 
 
 @router.post("/pulse/acted")

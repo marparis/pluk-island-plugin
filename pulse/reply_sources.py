@@ -10,7 +10,7 @@ _MESSAGING_FALLBACK = frozenset({
     "sms", "dingtalk", "api_server", "webhook", "msgraph_webhook", "feishu", "wecom", "wecom_callback",
     "weixin", "bluebubbles", "qqbot", "yuanbao", "relay", "homeassistant", "teams",
 })
-_NOT_MESSAGING = frozenset({"", "local", "cli", "tui", "desktop", "cron"})
+_NOT_MESSAGING = frozenset({"", "local", "cli", "tui", "desktop", "gui", "cron"})
 
 
 def is_messaging(name: str) -> bool:

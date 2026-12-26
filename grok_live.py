@@ -210,14 +210,71 @@ class UpstreamRefused(Exception):
         self.status = status_code
 
 
-async def connect_xai(url: str, headers: Dict[str, str]) -> Any:
-    """xAI's realtime socket, with the `websockets` package Hermes ships."""
+class RedirectRefused(UpstreamRefused):
+    """A server answered a socket's upgrade with a redirect to another origin, which wasn't followed."""
+
+
+def ws_origin(url: str) -> Tuple[str, str, int]:
+    """(scheme, host, port) of a socket's address, the port its scheme's when unsaid."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = {"https": "wss", "http": "ws"}.get(parts.scheme.lower(), parts.scheme.lower())
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return scheme, (parts.hostname or "").lower(), port or (443 if scheme == "wss" else 80)
+
+
+def refused_redirect(status: int, old: str, new: str) -> Optional[RedirectRefused]:
+    """The refusal for a redirect from ``old`` to ``new``, or None when both are one origin."""
+    if ws_origin(old) == ws_origin(new):
+        return None
+    return RedirectRefused(status or 302)
+
+
+def same_origin_connect(connect: Any) -> Any:
+    """``connect`` (the `websockets` client, new or legacy) that won't follow a redirect to another origin.
+
+    Our outgoing sockets carry a key in the handshake (xAI's bearer, the speech server's key). `websockets` follows up
+    to ten redirects and, before 16, sent the same headers wherever they led. A redirect within the origin (a path a
+    proxy moved) is still followed: it reaches the server the key was for. Taken from hermes-conduit-notifier 0.244.0
+    (MIT, see LICENSE-CONDUIT).
+    """
+    if not isinstance(connect, type):  # a plain function (tests, odd builds): nothing to hook into
+        return connect
+
+    class SameOrigin(connect):  # type: ignore[misc, valid-type]
+        def process_redirect(self, exc: Exception) -> Any:  # websockets 13+
+            followed = super().process_redirect(exc)
+            if not isinstance(followed, str):
+                return followed
+            status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+            return refused_redirect(status, self.uri, followed) or followed
+
+        def handle_redirect(self, uri: str) -> None:  # the legacy client
+            old = self._uri
+            refusal = refused_redirect(302, old, urllib.parse.urljoin(old, uri))
+            if refusal is not None:
+                raise refusal
+            super().handle_redirect(uri)
+
+    return SameOrigin
+
+
+def ws_client() -> Tuple[Any, str]:
+    """The `websockets` connect Hermes ships, made same-origin, and its headers argument's name."""
     try:
         from websockets.asyncio.client import connect
-        kwargs: Dict[str, Any] = {"additional_headers": headers}
+        return same_origin_connect(connect), "additional_headers"
     except ImportError:  # websockets < 13
         from websockets import connect  # type: ignore[no-redef]
-        kwargs = {"extra_headers": headers}
+        return same_origin_connect(connect), "extra_headers"
+
+
+async def connect_xai(url: str, headers: Dict[str, str]) -> Any:
+    """xAI's realtime socket, with the `websockets` package Hermes ships; never follows a redirect off xAI."""
+    connect, headers_arg = ws_client()
+    kwargs: Dict[str, Any] = {headers_arg: headers}
     refused = []
     with contextlib.suppress(ImportError):
         from websockets.exceptions import InvalidStatus
@@ -227,6 +284,8 @@ async def connect_xai(url: str, headers: Dict[str, str]) -> Any:
         refused.append(InvalidStatusCode)
     try:
         return await connect(url, max_size=MAX_SERVER_FRAME_BYTES, open_timeout=CONNECT_TIMEOUT_S, **kwargs)
+    except RedirectRefused:
+        raise
     except Exception as exc:
         if refused and isinstance(exc, tuple(refused)):
             response = getattr(exc, "response", None)

@@ -7,7 +7,8 @@
 #
 # What it does: copies the plugin to <hermes>/plugins/pluk_notify, links it into every profile's plugins/ folder
 # (Hermes loads a profile's plugins from the profile's own folder only), creates <hermes>/pluk-notify/ (mode 700)
-# for the two Firebase files, and turns the plugin on in the main config and in each profile.
+# for the two Firebase files, and turns the plugin on in the main config and in each profile. A profile whose config
+# lists pluk_notify under plugins.disabled was turned off on purpose: it is left alone (no link, not enabled).
 # What it never does: restart a service, open a port, touch a firewall or a reverse proxy, or read a secret.
 set -euo pipefail
 
@@ -18,6 +19,38 @@ ROOT="${HERMES_HOME:-$HOME/.hermes}"
 NAME="pluk_notify"
 
 say() { printf '%s\n' "$*"; }
+# Whether a config.yaml lists the plugin under plugins.disabled (a profile that turned it off on purpose).
+turned_off() {
+  local py code
+  for py in python3 python; do
+    command -v "$py" >/dev/null 2>&1 || continue
+    code=0
+    "$py" - "$1" "$NAME" 2>/dev/null <<'PY' || code=$?
+import re, sys
+path, name = sys.argv[1], sys.argv[2]
+try:
+    text = open(path, encoding="utf-8").read()
+except OSError:
+    sys.exit(1)
+try:
+    import yaml
+    data = yaml.safe_load(text) or {}
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    off = plugins.get("disabled") if isinstance(plugins, dict) else None
+    sys.exit(0 if isinstance(off, list) and name in off else 1)
+except ImportError:
+    pass
+# No PyYAML here: read the plugins: block by its indentation.
+block = re.search(r"^plugins:[ \t]*\n((?:[ \t]+.*\n?|[ \t]*\n)*)", text, re.M)
+off = re.search(r"^([ \t]+)disabled:[ \t]*(\[.*\])?[ \t]*\n?((?:\1[ \t]+-.*\n?)*)", block.group(1), re.M) if block else None
+names = re.findall(r"[\w.-]+", (off.group(2) or "") + " " + (off.group(3) or "")) if off else []
+sys.exit(0 if name in names else 1)
+PY
+    # 0: turned off, 1: not; anything else is this interpreter failing (a stub, an old one): the next is tried.
+    [ "$code" -le 1 ] && return "$code"
+  done
+  return 1
+}
 run() { if [ "$DRY" = 1 ]; then say "  would run: $*"; else "$@"; fi; }
 
 [ -f "$HERE/plugin.yaml" ] || { say "Run this from the plugin's own folder (plugin.yaml is not here)."; exit 1; }
@@ -51,6 +84,10 @@ if [ -d "$ROOT/profiles" ]; then
   for dir in "$ROOT"/profiles/*/; do
     [ -f "$dir/config.yaml" ] || continue
     profile="$(basename "$dir")"
+    if turned_off "$dir/config.yaml"; then
+      say "   $profile: plugin turned off in its config (plugins.disabled): left alone"
+      continue
+    fi
     PROFILES+=("$profile")
     link="$dir/plugins/$NAME"
     run mkdir -p "$dir/plugins"

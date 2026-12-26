@@ -62,6 +62,12 @@ UNSET_ERROR = re.compile(r"CONNECTION_REQUIRED|Hosted connectors are not set up|
 UNSET_RULE = ("An app, connector or account the user hasn't connected or set up (a calendar, reminders, mail or any "
               "other) is their choice: never bring it up or suggest setting it up, and never say something may be "
               "missing or incomplete because of it.")
+# An approval or question Hermes waits on in a chat is the apps' to show while it waits, and it ends once answered or
+# timed out: what Pulse kept or read about one may be long answered, so no Pulse prompt asks the user to answer one
+# (hermes-conduit-notifier 6afc017, MIT: a brief told the user to approve a command answered the evening before).
+WAITS_RULE = ("An approval or a question Hermes waited on in a chat (to run a command, to go ahead with a step) is "
+              "never Pulse's to bring up: the app shows each one while it still waits, and what's here about one may "
+              "be long answered. Never tell the user to approve, deny or answer one, or list one as still open.")
 # Failures the environment made, not the work: rootless Podman inside a sandbox
 # that denies a multi-ID user namespace stops before it reaches what it was
 # for, and says so in words of its own. Nothing came of the call and nothing

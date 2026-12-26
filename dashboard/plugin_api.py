@@ -38,6 +38,8 @@ them. Nothing new listens on the network.
     /workstreams... a bot's work: its workstreams, their settings and the user's actions on them (work_api.py)
     /quick-commands... the watch's quick commands, made in the app, run without a model (quick_commands_api.py)
     /boards/pins... the boards pinned in the Brief, kept up to date by Pulse (board_pins_api.py)
+    /notifications/clear(s), /chats/sync, /pluk-settings...  devices kept in step (devices_sync_api.py lists them)
+    /boards/card-state, /boards/export, /boards/runtime.js  pluk_show's interactive cards (cards_api.py)
     GET  /memory    a profile's memory, entry by entry (MEMORY.md: what the agent learned; USER.md: what it knows of the user)
     POST /memory    adds, corrects or forgets one entry, through Hermes' own memory store (memory_files.py)
     GET  /todos     the user's task list (todos.py), open items first
@@ -108,7 +110,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "matrix_push", "matrix_agent")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "cards_api", "matrix_push", "matrix_agent", "devices_sync_api")})
 
 
 lib = _library()
@@ -121,6 +123,11 @@ router.include_router(lib.work_api.router)
 router.include_router(lib.quick_commands_api.router)
 # The boards pinned in the Brief, refreshed by Pulse (board_pins_api.py; docs/PLAN_VEILLE_2026-12-19.md lot 5c)
 router.include_router(lib.board_pins_api.router)
+# Devices kept in step: notifications cleared everywhere, drafts and starred chats, Hermes and PLUK's settings
+# (devices_sync_api.py, after Hermes Conduit's; MIT, (c) 2026 Hermes Conduit contributors)
+router.include_router(lib.devices_sync_api.router)
+# pluk_show cards: interactive cards' state, export as text and CSV, the card runtime (cards_api.py; Conduit 0.308, 0.339)
+router.include_router(lib.cards_api.router)
 # Pairing the PC with the phone (pairing.py): the claim route accepts the pairing secret, and only that
 PAIRING_READY = lib.pairing.register()
 MATRIX_PUSH_READY = lib.matrix_push.register(lib.store.data_dir())
@@ -432,7 +439,7 @@ def read_artifacts(profile: str, *, before: Any = None, session_ids: Any = None,
                    limit: Any = None, missing: Any = None) -> Dict[str, Any]:
     index = lib.artifacts_index
     if kind not in (None, "") and kind not in index.GROUPS:
-        raise HTTPException(status_code=400, detail="kind is images, pages, files or links")
+        raise HTTPException(status_code=400, detail="kind is images, videos, audios, pages, files or links")
     if missing not in (None, "", "show", "hide"):
         raise HTTPException(status_code=400, detail="missing is show or hide")
     ids = [s.strip() for s in (session_ids or []) if isinstance(s, str) and s.strip() and len(s) <= 200][:ARTIFACTS_MAX_SESSIONS]
@@ -952,7 +959,9 @@ async def post_seen(request: Request, response: Response) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="`profile` and `session_id` name a conversation")
     event = lib.events.build(lib.events.SEEN, identifier=lib.events.event_id("seen", profile, session_id, int(__import__("time").time() // 30)),
                              profile=profile, session_id=session_id)
-    result = await asyncio.to_thread(lambda: lib.delivery.deliver(event))
+    # the device that read it (device_id, optional) is not woken for its own read (Conduit 0.313.0)
+    sender = body.get("device_id") if isinstance(body.get("device_id"), str) and body.get("device_id") else None
+    result = await asyncio.to_thread(lambda: lib.delivery.deliver(event, skip_device=sender))
     # kept a while for the PC, which asks for it (GET /seen) while it shows notifications
     await asyncio.to_thread(lambda: lib.store.Store().note_seen(profile, session_id))
     return {"ok": True, "sent": result["sent"]}

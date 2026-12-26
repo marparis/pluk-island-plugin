@@ -11,6 +11,15 @@ acts on it, skipping the Bot Chat's model; its settings are the ones `hermes plu
                                                    workstream_approvals, workstream_model, unavailable...
     POST /workstreams/settings?profile=            a change to any of them (a value out of range is a 400, changing
                                                    nothing); turning the policy on makes the bot's registry.
+    GET  /workstreams/capacity?profile=            {capacity: {limit, most, held, free, working, waiting, needs_you,
+                                                   ready}, on, findings}: how much more the bot can take now, by the
+                                                   count that lets one start (work_way.py, after Conduit 0.350)
+    GET  /workstreams/way?profile=                 {on, findings, most, max_running}: the bot's new way of working
+                                                   (off by default) and Coordination: Automatic (findings off|automatic)
+    POST /workstreams/way?profile=                 {on?: bool, findings?: "off"|"automatic"}: a wrong value is a 400,
+                                                   changing nothing. GET /workstreams rows carry ``said`` ({state:
+                                                   waiting|done, text, at}, what a workstream said of itself) and the
+                                                   answer ``capacity`` and ``way``.
     POST /workstreams/{ref}/{action}?profile=      send {"text"}, stop, continue, check, approve or deny
                                                    {"request_id"}; pin, unpin, resolve, reopen; for a question (P1):
                                                    approve, decline, answer {"choice"}.
@@ -97,8 +106,11 @@ def _scoped(profile: str, action: Callable[[Any, Any], Dict[str, Any]]) -> Dict[
     tool = _module("work_tool")
     setup = _module("room_setup")
     home = _profile_home(profile)
+    way = importlib.import_module(f"{__package__}.work_way")
     with setup.profile_scope(profile):
-        return action(tool.copy_for(home) or tool, home)
+        chosen = tool.copy_for(home) or tool
+        way.raise_limit(chosen.work_store)  # up to 12 at once, in this process too
+        return action(chosen, home)
 
 
 async def _route(kind: str, profile: str, action: Callable[[Any, Any], Dict[str, Any]]) -> Any:
@@ -139,7 +151,78 @@ async def get_workstreams(response: Response, profile: Optional[str] = None, res
     name = _profile(profile)
     if resolved:
         return await _route("read", name, lambda tool, home: tool.app_list(home, resolved=True, before=before))
-    return await _route("read", name, lambda tool, home: tool.app_list(home))
+    return await _route("read", name, lambda tool, home: _with_way(tool, home, tool.app_list(home)))
+
+
+def _way() -> Any:
+    return importlib.import_module(f"{__package__}.work_way")
+
+
+def _with_way(tool: Any, home: Any, answer: Dict[str, Any]) -> Dict[str, Any]:
+    """The Work panel's list with what each workstream said of itself, the bot's capacity and its way of working."""
+    way = _way()
+    answer["way"] = way.settings(home)
+    if not tool.work_store.exists(home) or answer.get("ok") is False:
+        return answer
+    try:
+        store = tool.work_store.Store(home)
+        answer["capacity"] = way.capacity(store)
+        for row in answer.get("work") or []:
+            work = store.get(row.get("ref")) if isinstance(row, dict) else None
+            marked = way.said(store, work) if work is not None else None
+            if marked:
+                row["said"] = marked
+    except Exception:  # noqa: BLE001 - the list itself still answers
+        pass
+    return answer
+
+
+def _capacity(tool: Any, home: Any) -> Dict[str, Any]:
+    way = _way()
+    settings = way.settings(home)
+    if not tool.work_store.exists(home):
+        limit = tool.work_store.DEFAULT_MAX_RUNNING
+        count = {"limit": limit, "most": way.LIMIT, "held": 0, "free": limit, "working": 0, "waiting": 0,
+                 "needs_you": 0, "ready": 0}
+    else:
+        count = way.capacity(tool.work_store.Store(home))
+    return {"capacity": count, **settings}
+
+
+def _way_settings(tool: Any, home: Any) -> Dict[str, Any]:
+    way = _way()
+    store = tool.work_store.Store(home) if tool.work_store.exists(home) else None
+    return {**way.settings(home), "most": way.LIMIT,
+            "max_running": store.max_running() if store is not None else tool.work_store.DEFAULT_MAX_RUNNING}
+
+
+def _save_way(tool: Any, home: Any, body: Dict[str, Any]) -> Dict[str, Any]:
+    way = _way()
+    try:
+        way.save(home, body)
+    except way.WayError as exc:
+        return _refused("invalid", str(exc))
+    return _way_settings(tool, home)
+
+
+@router.get("/workstreams/capacity")
+async def get_workstreams_capacity(response: Response, profile: Optional[str] = None) -> Any:
+    response.headers["Cache-Control"] = "no-store"
+    return await _route("read", _profile(profile), _capacity)
+
+
+@router.get("/workstreams/way")
+async def get_workstreams_way(response: Response, profile: Optional[str] = None) -> Any:
+    response.headers["Cache-Control"] = "no-store"
+    return await _route("read", _profile(profile), _way_settings)
+
+
+@router.post("/workstreams/way")
+async def post_workstreams_way(request: Request, response: Response, profile: Optional[str] = None) -> Any:
+    response.headers["Cache-Control"] = "no-store"
+    name = _profile(profile)
+    body = await _body(request)
+    return await _route("act", name, lambda tool, home: _save_way(tool, home, body))
 
 
 @router.get("/workstreams/settings")

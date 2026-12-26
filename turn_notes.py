@@ -137,12 +137,15 @@ def _texts(entry: Any, ttl: int, stamp: float) -> list[str]:
     return [NOTES[n] for n in names if isinstance(n, str) and n in NOTES]
 
 
-def session_has(session_id: Any, note: str, folder: Optional[Path] = None, *, now: Optional[float] = None) -> bool:
-    """Whether session `session_id` carries note `note` (one of SESSION_NOTES) right now."""
+def session_has(session_id: Any, note: str, folder: Optional[Path] = None, *, now: Optional[float] = None,
+                strict: bool = False) -> bool:
+    """Whether session `session_id` carries note `note` (one of SESSION_NOTES) right now. With `strict` (a guard's
+    check), a notes file that is there but can't be read raises StoreError rather than reading as "no note"."""
     if not isinstance(session_id, str) or not session_id:
         return False
     stamp = time.time() if now is None else now
-    entry = _store(folder)._read(FILE, KEY).get("session:" + session_id)
+    store = _store(folder)
+    entry = (store._read_checked if strict else store._read)(FILE, KEY).get("session:" + session_id)
     if not isinstance(entry, dict) or stamp - float(entry.get("at") or 0) > SESSION_TTL_S:
         return False
     return note in (entry.get("notes") or [entry.get("note")])

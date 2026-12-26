@@ -21,6 +21,7 @@ from __future__ import annotations
 import functools
 import importlib
 import logging
+import re
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -32,6 +33,11 @@ LOCAL_NOTE = "gateway.session_cron"
 METHOD = "_deliver_to_bot_chat"
 _GUARD = "__pluk_cron_bot_chat__"
 HEADER = '[Scheduled job "{name}" report: shown in the chat, no reply asked for]'
+
+# Hermes' no-notification marker opening or closing a report ("[SILENT] No changes", "Nothing new. [SILENT]"): never shown
+# in the chat as part of the report's words (hermes-conduit 0.343.19, iOS #5429).
+_SILENT_HEAD = re.compile(r"\A\s*\[silent\][ \t]*[:.\-]?\s*", re.IGNORECASE)
+_SILENT_TAIL = re.compile(r"\s*\[silent\][\s.!*_`]*\Z", re.IGNORECASE)
 
 _lock = threading.Lock()
 _installed: Optional[tuple[Any, Callable[..., Any], Callable[..., Any]]] = None
@@ -69,12 +75,17 @@ def _bot_chat(home: Path) -> Optional[str]:
     return _bot_chat_tip(home)
 
 
+def without_silent(text: str) -> str:
+    """The report without a [SILENT] marker at its start or end; the rest as it is."""
+    return _SILENT_TAIL.sub("", _SILENT_HEAD.sub("", text, count=1), count=1)
+
+
 def note_text(job: Any, content: Any, redact: Callable[[str, str], str]) -> Optional[str]:
-    """The note: a header the bot reads as "nobody asked you to act", then the report, redacted as Hermes' own delivery
-    redacts it. None when it cannot be redacted (Hermes' own delivery then runs)."""
+    """The note: a header the bot reads as "nobody asked you to act", then the report (without a [SILENT] marker),
+    redacted as Hermes' own delivery redacts it. None when it cannot be redacted (Hermes' own delivery then runs)."""
     job = job if isinstance(job, dict) else {}
     name = str(job.get("name") or job.get("id") or "?")
-    text = content if isinstance(content, str) else str(content or "")
+    text = without_silent(content if isinstance(content, str) else str(content or ""))
     try:
         name, text = redact(name, "job name"), redact(text, "bot-chat payload")
     except Exception:  # noqa: BLE001

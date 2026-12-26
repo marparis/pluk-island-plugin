@@ -258,6 +258,25 @@ class Store:
                 _write_json(path, {key: table})
             return result
 
+    def _read_checked(self, name: str, key: str) -> dict[str, Any]:
+        """As ``_read``, for a guard's check: a missing file is an empty table, but one that is there and can't be
+        read (a write half done, a disk error) raises StoreError instead of passing for empty, so the guard fails
+        closed. Asked again once after a short pause: a file being replaced is unreadable for a moment."""
+        path = self.folder / name
+        for attempt in range(2):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError):
+                if attempt == 0:
+                    time.sleep(0.05)
+                    continue
+                raise StoreError("unreadable", f"{name} could not be read", 503) from None
+            table = value.get(key) if isinstance(value, dict) else None
+            return table if isinstance(table, dict) else {}
+        return {}
+
     def _read(self, name: str, key: str) -> dict[str, Any]:
         value = _read_json(self.folder / name)
         table = value.get(key) if isinstance(value, dict) else None

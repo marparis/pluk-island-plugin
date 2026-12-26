@@ -58,7 +58,9 @@ KEEP_TOOLS = frozenset({"memory", "skill_manage", "cronjob", "cronjob_manage", "
                         "pluk_pulse_add", "kanban_create", "brv_curate", "retaindb_remember", "retaindb_upload_file",
                         "retaindb_ingest_file"})
 # For these, only some actions keep something; the others read.
-KEEP_ACTIONS = {"memory": frozenset({"add", "replace", "remove"}), "phone_calendar": frozenset({"add"})}
+KEEP_ACTIONS = {"memory": frozenset({"add", "replace", "remove"}), "phone_calendar": frozenset({"add"}),
+                # a change to PLUK's settings (pluk_settings.py) lasts beyond the chat
+                "pluk_settings": frozenset({"change"})}
 READ_ACTIONS = frozenset({"list", "get", "show", "view", "read", "search", "query", "status", "find", "recall"})
 KEEP_WORDS = ("remember", "memorize", "memorise", "add_memory", "save_memory", "store_memory", "fact_store")
 KEEP_VERBS = frozenset({"add", "create", "new", "insert", "update", "edit", "delete", "remove", "patch", "schedule",
@@ -346,6 +348,10 @@ class Guard:
 
 guard = Guard()
 
+# When the guard's own check failed: the call is refused rather than let through unchecked.
+UNCHECKED_MESSAGE = ("PLUK's guard couldn't check this tool call just now, so it was not run. Try again in a moment; if "
+                     "it keeps failing, tell the user.")
+
 
 def register(ctx: Any) -> None:
     """Its own hooks, apart from the quiet ones: a block must reach Hermes. It never raises into a turn."""
@@ -375,9 +381,9 @@ def register(ctx: Any) -> None:
         try:
             return guard.before(kwargs.get("session_id"), kwargs.get("tool_name"), kwargs.get("args"),
                                 kwargs.get("conversation_id"))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a check that failed made no decision: the call doesn't run (fails closed)
             logger.warning("pluk_notify: the injection guard failed", exc_info=True)
-            return None
+            return {"action": "block", "message": UNCHECKED_MESSAGE}
 
     def post_tool_call(**kwargs: Any) -> None:
         try:

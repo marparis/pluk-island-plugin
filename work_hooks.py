@@ -8,6 +8,8 @@ the user or has something to show, the Bot Chat hears of it and tells the user. 
 
 - pre_llm_call: the Bot Chat's open work and what other chats still ask the user, as its turn's context; a
   workstream's turn start is recorded.
+- work_way.py, the new way of working (per bot, off by default): the work_help and work_status tools, a finished
+  workstream's result as a note in the Bot Chat (no turn), the capacity line and the findings other workstreams pass.
 - pre_tool_call: the Bot Chat runs only what its bot's setting allows (fails closed once the bot has work), one chat
   drives the bot's screen at a time, a workstream's steps are journaled for restarts, and its question waits on the
   user.
@@ -28,6 +30,7 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 _work: Any = None
+_way: Any = None
 _forks: Any = None
 _surface: Any = None
 _is_child: Callable[[Any], bool] = lambda session_id: False
@@ -122,7 +125,10 @@ def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
         _quietly(_work.turn_started, session_id)
     notes = []
     for step in (lambda: _work.digest(session_id),
-                 lambda: _work.asked_note(session_id, _surface is not None and _surface.turn_entry(session_id) == "spoken")):
+                 lambda: _work.asked_note(session_id, _surface is not None and _surface.turn_entry(session_id) == "spoken"),
+                 # The new way of working (work_way.py): the bot's capacity in its Bot Chat, other workstreams' findings
+                 lambda: _way.capacity_note(_work, session_id) if _way is not None else None,
+                 lambda: _way.findings_note(_work, session_id) if _way is not None else None):
         try:
             note = step()
         except Exception:  # noqa: BLE001
@@ -240,7 +246,7 @@ HOOKS = (("pre_llm_call", pre_llm_call), ("pre_tool_call", pre_tool_call), ("pos
 def register(ctx: Any, *, is_child: Callable[[Any], bool]) -> bool:
     """Registers the work tools (shown only for a bot whose workstreams are on) and their hooks; False when this
     Hermes lacks what they need. The hooks run for every bot: they do nothing for one without work."""
-    global _work, _forks, _surface, _is_child
+    global _work, _forks, _surface, _is_child, _way
     try:
         from .pulse import forks, turn_surface, work_tool
     except Exception:  # noqa: BLE001
@@ -258,6 +264,14 @@ def register(ctx: Any, *, is_child: Callable[[Any], bool]) -> bool:
         logger.warning("pluk_notify: bot workstreams did not start", exc_info=True)
         _work = None
         return False
+    try:
+        from . import work_way
+
+        work_way.register(ctx, work_tool)
+        _way = work_way
+    except Exception:  # noqa: BLE001 - the workstreams run as before without it
+        logger.info("pluk_notify: the new way of working is not available", exc_info=True)
+        _way = None
     for name, function in HOOKS:
         try:
             ctx.register_hook(name, function)
@@ -267,7 +281,13 @@ def register(ctx: Any, *, is_child: Callable[[Any], bool]) -> bool:
 
 
 def unload() -> None:
-    global _work
+    global _work, _way
+    try:
+        if _way is not None and _work is not None:
+            _way.uninstall(_work)
+    except Exception:  # noqa: BLE001
+        pass
+    _way = None
     try:
         if _work is not None:
             _work.stop()

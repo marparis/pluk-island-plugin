@@ -24,7 +24,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-TURN_MARKER_SURFACES = frozenset({"desktop", "tui"})
+TURN_MARKER_SURFACES = frozenset({"desktop", "tui", "gui"})
 # The route's workers and Pulse take over in the same process; Hermes' file
 # lock may not exclude threads of one process, so they also take this one.
 # The dashboard loads this file as conduit_push_dashboard_pkg.chat_takeover

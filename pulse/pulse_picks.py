@@ -52,6 +52,9 @@ SHAPES = ("date", "due", "runs", "promise", "status", "steps", NUMBER, WAITING, 
 # The morning brief's own look (pulse_brief.look): made in code from its
 # reply, never a shape the model picks.
 BRIEF = "brief"
+# Getting ready for a calendar entry (pulse_prep.pick): made in code from its
+# run's sourced lines, never a shape a model picks.
+PREP = "prep"
 ASK, OPEN, DRAFT, DONE, LATER = "ask", "open", "draft", "done", "later"
 ACTIONS = (ASK, OPEN, DRAFT, DONE, LATER)
 MAX_ACTIONS = 2
@@ -530,7 +533,7 @@ def look(card: Mapping[str, Any]) -> dict:
     if pick is None:
         return {"shape": PLAIN, "facts": {}, "actions": []}
     actions = pick.get("actions") if isinstance(pick.get("actions"), list) else []
-    return {"shape": pick.get("shape") if pick.get("shape") in SHAPES + (BRIEF,) else PLAIN,
+    return {"shape": pick.get("shape") if pick.get("shape") in SHAPES + (BRIEF, PREP) else PLAIN,
             "facts": pick.get("facts") if isinstance(pick.get("facts"), dict) else {},
             # A card kept from before calendar entries lost the button loses it too.
             "actions": off_calendar(actions) if from_calendar(card.get("subject"), pick.get("subject")) else actions,
@@ -565,6 +568,10 @@ def same_subject(card_subject: str, subject: str) -> bool:
         return True
     pair = {card_subject.startswith(DATE_SUBJECTS), subject.startswith(DATE_SUBJECTS)}
     return pair == {True, False} and ITEM_SUBJECT in (card_subject[:len(ITEM_SUBJECT)], subject[:len(ITEM_SUBJECT)])
+
+
+def _ref_id(text: str) -> Optional[int]:
+    return int(text) if text.isdigit() else None
 
 
 def resolve(pulse_store: Any, pick: Mapping[str, Any], subject: str, now: float,
@@ -604,13 +611,23 @@ def resolve(pulse_store: Any, pick: Mapping[str, Any], subject: str, now: float,
     said_by = float(said_by) if isinstance(said_by, (int, float)) and not isinstance(said_by, bool) else None
     if subject and not subject.startswith(DATE_SUBJECTS):
         last = lambda card: max(float(card["created_at"]), float(card.get("updated_at") or 0))
-        open_cards = [card for card in pulse_store.open_cards_with([subject], 0.0) if int(card["id"]) not in closing]
+        # A remembered item's: by its subject, or by its id on a card with
+        # none (a report line with no pick, one from before picks), so a
+        # report card about it never stands beside its open card (notifier 94744e2).
+        item = _ref_id(subject[len(ITEM_SUBJECT):]) if subject.startswith(ITEM_SUBJECT) else None
+        about = (pulse_store.open_cards_for_item(item, subject) if item is not None
+                 else pulse_store.open_cards_with([subject], 0.0))
+        open_cards = [card for card in about if int(card["id"]) not in closing]
         open_now = [card for card in open_cards
                     if last(card) >= now - HOLD_S and (said_by is None or last(card) > said_by)]
         if open_now:
             # Its card says it still: no second card (Pulse's open-card rule).
             return DROP, int(open_now[0]["id"]), HOLD
         if open_cards:
+            # One whose Do it is still being followed first: it's the card the
+            # item keeps (pulse_learning.fold_item_cards), so news lands where it stays.
+            acting = pulse_store.acted_at([int(card["id"]) for card in open_cards]) if len(open_cards) > 1 else {}
+            open_cards.sort(key=lambda card: int(card["id"]) not in acting)
             # An open card about it from before then, whatever kind the pick
             # gives it now (Eric, 2026-11-22: one phone reminder as a
             # Reminder card on Thursday and a Commitment card on Saturday):

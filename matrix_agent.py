@@ -392,9 +392,15 @@ def _messages_chat(session_id: str, folder: Optional[Path]) -> None:
     _change(change, folder)
 
 
-def is_messages_chat(session_id: Any, folder: Optional[Path] = None) -> bool:
+def is_messages_chat(session_id: Any, folder: Optional[Path] = None, *, strict: bool = False) -> bool:
+    """Whether this chat read the user's messages lately. With `strict` (the tool guard), a state file that is there but
+    can't be read raises StoreError instead of reading as "no"."""
     if not isinstance(session_id, str) or not session_id:
         return False
+    if strict:
+        sessions = _store(folder)._read_checked(FILE, KEY).get("sessions")
+        at = sessions.get(session_id) if isinstance(sessions, dict) else None
+        return at is not None and time.time() - float(at or 0) < SESSION_TTL_S
     at = _read(folder)["sessions"].get(session_id)
     return at is not None and time.time() - float(at or 0) < SESSION_TTL_S
 
@@ -404,15 +410,20 @@ BLOCK_MESSAGE = ("Chat de messagerie : tu as lu les messages de l'utilisateur ic
                  "chose, l'utilisateur ouvrira un autre chat.")
 
 
+# When the check itself couldn't be made: the tool is refused rather than let through unchecked (fails closed).
+UNCHECKED_MESSAGE = ("Le plugin n'a pas pu vérifier tout de suite si ce chat a lu les messages de l'utilisateur : cet "
+                     "outil est refusé. Réessaie dans un moment.")
+
+
 def before(session_id: Any, tool_name: Any, folder: Optional[Path] = None) -> Optional[dict]:
-    """A block for every other tool in a messages chat, or None. Never raises."""
+    """A block for every other tool in a messages chat, or None. Never raises: a check that fails refuses the tool."""
     try:
         name = str(tool_name or "")
         if name in TOOLS or name in ALSO_ALLOWED:
             return None
-        return {"action": "block", "message": BLOCK_MESSAGE} if is_messages_chat(session_id, folder) else None
+        return {"action": "block", "message": BLOCK_MESSAGE} if is_messages_chat(session_id, folder, strict=True) else None
     except Exception:  # noqa: BLE001
-        return None
+        return {"action": "block", "message": UNCHECKED_MESSAGE}
 
 
 # ------------------------------------------------------------------ the tools

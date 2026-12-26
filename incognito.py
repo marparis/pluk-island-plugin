@@ -13,6 +13,7 @@ works without a tool call, so no hook sees it.
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Optional
 
 # Tools that keep something beyond the chat, by their exact name.
@@ -29,6 +30,9 @@ _KEEPING_WORDS = ("remember", "memorize", "memorise", "add_memory", "save_memory
 MESSAGE = ("Chat incognito : l'utilisateur a demandé que rien ne soit gardé, donc cet outil est refusé ici "
            "(mémoire, profil, compétences, tâches planifiées, liste de tâches). Réponds sans rien enregistrer ; "
            "s'il veut garder quelque chose, il le fera dans un chat normal.")
+# When the chat's notes can't be read just now: the keeping tool is refused rather than let through unchecked.
+UNCHECKED = ("Cet outil garde quelque chose, et le plugin n'a pas pu vérifier tout de suite si ce chat est incognito : "
+             "il est refusé. Réessaie dans un moment, ou réponds sans rien enregistrer.")
 
 
 def keeps(tool_name: Any) -> bool:
@@ -48,7 +52,7 @@ def before(session_id: Any, tool_name: Any, *, is_incognito=None) -> Optional[di
         if is_incognito is None:
             from . import turn_notes
 
-            is_incognito = turn_notes.session_has
+            is_incognito = functools.partial(turn_notes.session_has, strict=True)
         return {"action": "block", "message": MESSAGE} if is_incognito(session_id, "incognito") else None
-    except Exception:  # noqa: BLE001 - the turn goes on; the note still asks the agent
-        return None
+    except Exception:  # noqa: BLE001 - not checked: a keeping tool doesn't run (fails closed, as Hermes for a rule that raised)
+        return {"action": "block", "message": UNCHECKED}

@@ -17,7 +17,7 @@ from typing import Any, Optional
 from . import pulse, pulse_candidates, pulse_delivery, pulse_followup, pulse_hermes, pulse_learning, pulse_memory
 from . import pulse_ahead, pulse_claims, pulse_hours, pulse_places, pulse_proposals, pulse_push, pulse_quiet, pulse_spots
 from . import pulse_host as host
-from . import pulse_prefs
+from . import pulse_access, pulse_prefs
 from . import pulse_report
 from . import pulse_picks
 from . import pulse_silence
@@ -633,6 +633,8 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
     elsewhere = _do_it_elsewhere(home, cards, chat, workers, now)
     # Where Do it last got a card of the same kind done: the app offers it first.
     likes = _do_it_likes(pulse_store, home, cards, chat, workers, now)
+    # Done and Not now on a morning brief's lines (hermes-conduit-notifier 0.253.0).
+    line_states = pulse_learning.brief_line_states(pulse_store, cards) if looks else {}
     entries = []
     for card in cards:
         entry = pulse_learning.card_entry(card, marks.get(card["id"]), acts.get(card["id"]))
@@ -653,6 +655,8 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
             event_id = pulse_picks.calendar_event_id(card.get("subject"))
             if event_id:
                 shown = pulse_picks.calendar_look(shown, events.get(event_id))
+            if card["id"] in line_states and isinstance(shown.get("facts"), dict):
+                shown = {**shown, "facts": {**shown["facts"], "line_marks": line_states[card["id"]]}}
             entry.update(look=shown, card_ref=pulse_picks.card_id_text(card["id"]),
                          subject=card.get("subject") or "", updated_at=card.get("updated_at"))
         entries.append(entry)
@@ -668,6 +672,9 @@ def feed(pulse_store: Any, home: Optional[Path] = None, limit: int = pulse_learn
             # Its turns failing in a row (pulse.turn_trouble), for a banner
             # on the Pulse screen: the line, or "" while they get through.
             "trouble": ((pulse.turn_trouble(pulse_store, zone) or {}).get("line", "") if on else ""),
+            # What Pulse lost sight of (pulse_access, after hermes-conduit-notifier 0.293.0): the
+            # calendar or a phone's calendar that stopped answering, which the apps word in a banner.
+            "lost_access": pulse_access.lost(pulse_store, home, now) if on else [],
             # The night (pulse_hours): Not now's "later today" ends when it starts,
             # and at night it's just before the morning brief.
             "night": pulse_hours.night_text(pulse_store),
@@ -754,8 +761,8 @@ def done(pulse_store: Any, card_id: Any, is_done: Any = True, now: Optional[floa
 
 def dismiss(pulse_store: Any, card_id: Any, dismissed: Any = True, now: Optional[float] = None,
             until: Any = None, home: Any = None) -> bool:
-    """Swipes a card away ("Not now", nothing learned) until later today,
-    tomorrow or next week (``until``, pulse_followup.RESTS: it comes back
+    """Swipes a card away ("Not now", nothing learned) for half an hour,
+    until later today, tomorrow or next week (``until``, pulse_followup.RESTS: it comes back
     as new then) or for good, or puts it back with False; whether it
     changed. ``home`` gives the user's time zone (pulse.report_zone)."""
     now = time.time() if now is None else now
@@ -768,6 +775,14 @@ def dismiss(pulse_store: Any, card_id: Any, dismissed: Any = True, now: Optional
         zone = pulse.report_zone(pulse_store, Path(home) if home else Path("."), now)
         rest_until = pulse_followup.rest_time(until, now, zone, pulse_store)
     return _learning(lambda: pulse_learning.dismiss(pulse_store, card_id, dismissed, now=now, rest_until=rest_until))
+
+
+def brief_line(pulse_store: Any, card_id: Any, item_id: Any, mark: Any, now: Optional[float] = None) -> bool:
+    """Done ("done") or Not now ("rest") on a morning brief's line about a
+    remembered item, or Undo (None); whether it changed
+    (pulse_learning.mark_brief_line; hermes-conduit-notifier 0.253.0)."""
+    return _learning(lambda: pulse_learning.mark_brief_line(pulse_store, card_id, item_id, mark,
+                                                            now=time.time() if now is None else now))
 
 
 def acted(pulse_store: Any, card_id: Any, now: Optional[float] = None, chat: Any = None,

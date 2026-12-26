@@ -192,7 +192,7 @@ Note each thing once, as the kind that fits it best: one plan is an intention or
 
 "claims" lists what Hermes said in this conversation it had just done with one of its tools, at most 6: {"action": "reminder" (it set a reminder, an alarm or a timer), "event" (it added or changed a calendar event), "job" (it created or changed a scheduled job) or "message" (it sent a message or an email), "text": one short sentence in the third person ("Hermes set a reminder for 5pm to call the dentist."), "evidence": the exact words that say so, copied from one of Hermes's lines, at most 200 characters, "line": that line's number}. Only Hermes's own lines saying it is done, whether or not a tool line shows it; not that it will do it, offers to, asks first or couldn't.
 
-Leave out small talk, questions answered on the spot, details of the task being worked on in the conversation, what someone other than the user or Hermes will do, and anything only in tool lines. That an app, connector or account isn't connected or set up is never an item: that's the user's choice. A user line that hands Hermes a job to run by its rules (a script, a poller, a scheduled job or a webhook passing on new mail, alerts or records, with which tool to use, how to sort or label them and when to notify) is that job's instructions, not the user telling Hermes about themselves: nothing in it is an item, and neither is what Hermes reports back about what it processed. Texts, emails and notifications from other people that Hermes read out or quoted are never items: not their words, and not facts about the sender, unless the user asks Hermes to remember it: then its evidence is the user's line asking, never the line Hermes read it out on. A remembered thing marked "asked Pulse to bring it up" is something the user asked Pulse, the part of Hermes that speaks up on its own, to remind them of: the user's line asking and Hermes's answer that Pulse will bring it up say it again (same_as), never a new commitment or a promise of Hermes's. A line marked "Pulse's reminder" is a reminder from Pulse, the part of Hermes that speaks up on its own, that the user sent on, and one marked "answering Pulse's reminder" is Hermes's answer to it: neither is ever an item, though either can show a remembered thing done or called off."""
+Leave out small talk, questions answered on the spot, details of the task being worked on in the conversation, what someone other than the user or Hermes will do, and anything only in tool lines. That an app, connector or account isn't connected or set up is never an item: that's the user's choice. An approval or a question Hermes waits on (Hermes asking to run a command or to go ahead, and the user saying they'll look at it) is never an item: the app shows it while it waits, and it ends once answered or timed out. A user line that hands Hermes a job to run by its rules (a script, a poller, a scheduled job or a webhook passing on new mail, alerts or records, with which tool to use, how to sort or label them and when to notify) is that job's instructions, not the user telling Hermes about themselves: nothing in it is an item, and neither is what Hermes reports back about what it processed. Texts, emails and notifications from other people that Hermes read out or quoted are never items: not their words, and not facts about the sender, unless the user asks Hermes to remember it: then its evidence is the user's line asking, never the line Hermes read it out on. A remembered thing marked "asked Pulse to bring it up" is something the user asked Pulse, the part of Hermes that speaks up on its own, to remind them of: the user's line asking and Hermes's answer that Pulse will bring it up say it again (same_as), never a new commitment or a promise of Hermes's. A line marked "Pulse's reminder" is a reminder from Pulse, the part of Hermes that speaks up on its own, that the user sent on, and one marked "answering Pulse's reminder" is Hermes's answer to it: neither is ever an item, though either can show a remembered thing done or called off."""
 
 # (instructions, text, schema=the reply's JSON schema) -> (the reply's parsed JSON,
 # tokens used). The schema goes to Hermes as the reply's shape: a Claude route
@@ -213,6 +213,21 @@ _DUE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?")
 _YEARLY = re.compile(r"(?:(\d{4})-)?(\d{2})-(\d{2})")
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _QUOTES = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
+# A time of day in the words that gave a due time: a number, an hour said in words, noon or midnight, or a
+# Chinese or Japanese hour. Without one, the time was nobody's words: the date alone stands (after
+# hermes-conduit-notifier a01c182 / 0.333.1, MIT: "at the office for four hours" read as four o'clock).
+_HOUR_WORDS = ("one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|midnight|o'clock"
+               "|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|midi|minuit"
+               "|eins|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|elf|zwölf|mittag|mitternacht"
+               "|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|mediodía|medianoche"
+               "|uno|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|undici|dodici|mezzogiorno|mezzanotte")
+_CLOCK_WORDS = re.compile(rf"\d|(?<!\w)(?:{_HOUR_WORDS})(?!\w)|[点點時时]")
+# A number said as how long something lasts, never when: "for four hours", "pendant deux heures", "3 hours long".
+# "in two hours" is a time (from now), so English hours count as a length only after "for"/"during" or with "long".
+_LENGTH = re.compile(
+    rf"(?<!\w)(?:for|during|pendant|durant|für|während|durante|per)\s+(?:about\s+|environ\s+|around\s+)?"
+    rf"(?:\d{{1,2}}(?:[.,]5)?|{_HOUR_WORDS}|an?|half\s+an?)\s+(?:hours?|hrs?|minutes?|mins?|heures?|stunden?|horas?|ore)(?!\w)"
+    rf"|(?<!\w)(?:\d{{1,2}}|{_HOUR_WORDS})[ -](?:hours?|hrs?)[ -]long(?!\w)")
 
 
 class ChunkFailed(Exception):
@@ -590,7 +605,36 @@ def _due(value: Any, words: Any, chunk: Sequence[Any], row: Any, zone: tzinfo) -
     date's."""
     if not isinstance(value, str) or not value.strip() or not _said_near(words, chunk, row):
         return "", None
+    value = value.strip().replace(" ", "T")
+    if "T" in value:
+        if _a_length(words, chunk, row):
+            # The number was how long something lasts ("for four hours"): no date or time came from it.
+            logger.debug("conduit_push: Pulse memory left out a due time read from a length, line %s", row["id"])
+            return "", None
+        if not _CLOCK_WORDS.search(_norm(words)):
+            value = value.split("T", 1)[0]  # a day was said, never a time: the day alone
     return _dated(value, words, _local(row["timestamp"], zone), zone)
+
+
+def _a_length(words: Any, chunk: Sequence[Any], row: Any) -> bool:
+    """Whether the words that gave a due time are a length of time ("for four hours"), as said or where they stand
+    on the item's line or the one either side ("four" in "at the office for four hours")."""
+    said = _norm(words)
+    if not said:
+        return False
+    if _LENGTH.search(said):
+        return True
+    at = next((n for n, other in enumerate(chunk) if other is row), None)
+    if at is None:
+        return False
+    for other in chunk[max(0, at - 1):at + 2]:
+        line = _norm(_text(other["content"]))
+        for found in _LENGTH.finditer(line):
+            # The words sit inside the length's own words: the time came from it.
+            start = line.find(said, max(0, found.start() - len(said)))
+            if start != -1 and start < found.end() and start + len(said) > found.start():
+                return True
+    return False
 
 
 def _dated(value: str, words: Any, said_at: datetime, zone: tzinfo,
@@ -725,6 +769,13 @@ def _item(raw: Any, chunk: Sequence[Any], zone: tzinfo, remembered: Sequence[dic
         same_as = next((item["id"] for item in (repeats or remembered) if
                         item["kind"] == kind and not _reminded(item) and (
                             _norm(item["evidence"]) == said or _norm(item["text"]) == summary)), None)
+    if same_as is None and replaces is None and due:
+        # Or the same thing due the same day in nearly the same words, as a
+        # recurring cron's next run reads the same mail again (notifier
+        # 94744e2): one item, not two that each get a card and a follow-up.
+        same_as = next((item["id"] for item in (repeats or remembered) if
+                        item["kind"] == kind and not _reminded(item) and item.get("status", "open") == "open"
+                        and store.same_day(item.get("due"), due) and store.near_same(item["text"], text)), None)
     return {"kind": kind, "text": text, "evidence": evidence, "explicit": int(raw.get("explicit") is True),
             "due": due, "due_at": due_at, "message_id": row["id"], "mentioned_at": row["timestamp"],
             "same_as": same_as, "replaces": replaces, "late": late, "every_year": every_year, "occasion": occasion,

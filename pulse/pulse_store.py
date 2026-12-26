@@ -18,11 +18,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import sqlite3
 import threading
 import time
+import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from . import pulse_prefs as prefs
 
@@ -125,6 +129,11 @@ DEFAULTS: dict[str, Any] = {
     # memory's can't keep promises and to-dos from being checked.
     "followup_daily_tokens": None,  # None: the nudge level's
     "followup_today": None,  # {"day", "tokens"}
+    # A finite daily reserve for what the user asked for themselves (place
+    # moments, Do it checks) and for reports once memory's budget is spent:
+    # never unlimited (hermes-conduit-notifier 0.255.4, MIT).
+    "reserve_daily_tokens": 60_000,
+    "reserve_today": None,  # {"day", "tokens"}
     "nudge": "balanced",  # gentle, balanced or eager: pulse_learning.NUDGES
     # A backfill of older history: {"from", "to", "days", "active", "done"},
     # read after the chats as they happen (pulse_memory.run).
@@ -380,6 +389,19 @@ CREATE TABLE IF NOT EXISTS card_done (
     done_by TEXT NOT NULL DEFAULT 'user',
     prior_json TEXT NOT NULL DEFAULT '{}'
 );
+-- A morning brief's line marked from the Pulse screen (pulse_learning.
+-- mark_brief_line, hermes-conduit-notifier 0.253.0): "done" closed the
+-- remembered item it names, keeping what the item and its checks were
+-- (prior_json) for Undo; "rest" (Not now) keeps the item out of the brief
+-- and the report for a while (resting_items).
+CREATE TABLE IF NOT EXISTS brief_lines (
+    card_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    at REAL NOT NULL,
+    prior_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (card_id, item_id)
+);
 -- Do it on a card (pulse_followup.check_acts): once the chat has answered,
 -- Pulse reads it and marks the card done if it got done.
 CREATE TABLE IF NOT EXISTS card_acts (
@@ -627,6 +649,10 @@ PULSE = "pulse"
 # the job recovered, the parcel came): not the user's Done, and not a sign
 # the same words are dealt with, so the next incident's card can say them.
 INCIDENT = "incident"
+# Who closed a card when another open card about the same remembered thing
+# took its place (pulse_learning.fold_item_cards, notifier 94744e2): one card
+# per thing. Not done, and never shown: the card kept says it.
+FOLDED = "folded"
 
 
 def _listed(conn: Any, key: str) -> list[str]:
@@ -690,18 +716,7 @@ class PulseStore:
         self.path = Path(path)
         self.busy_timeout_s = busy_timeout_s
         with self._connect() as conn:
-            conn.executescript(_SCHEMA)
-            # A store from before a table had these.
-            for table, column, kind in _ADDED_COLUMNS:
-                if column in _columns(conn, table):
-                    continue
-                try:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-                except sqlite3.OperationalError:
-                    # Another process opening the same store added it first.
-                    if column not in _columns(conn, table):
-                        raise
-            conn.execute("CREATE INDEX IF NOT EXISTS cards_subject ON cards(subject)")
+            self._set_up_tables(conn)
             # Attempts from before text_sha: a whole text gets its digest; one
             # trim_finished may have cut already (finished, of a kind it cuts, one
             # line) gets UNKNOWN_DIGEST, so no message is taken for it by its first line.
@@ -749,21 +764,82 @@ class PulseStore:
                     conn.execute("ROLLBACK")
                     raise
 
-    def _connect(self) -> sqlite3.Connection:
+    def _set_up_tables(self, conn: sqlite3.Connection) -> None:
+        """The tables, their added columns and indexes: about 70 statements,
+        so not again while the file's schema is as this process left it
+        (hermes-conduit-notifier 0.343.14, MIT: the Pulse page opened slowly
+        while Hermes was busy)."""
+        file = _file(self.path)
+        if file is not None and _tables_as_of.get(file) == _schema_version(conn):
+            return
+        conn.executescript(_SCHEMA)
+        # A store from before a table had these.
+        for table, column, kind in _ADDED_COLUMNS:
+            if column in _columns(conn, table):
+                continue
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            except sqlite3.OperationalError:
+                # Another process opening the same store added it first.
+                if column not in _columns(conn, table):
+                    raise
+        conn.execute("CREATE INDEX IF NOT EXISTS cards_subject ON cards(subject)")
+        if file is not None:
+            if len(_tables_as_of) >= 256:
+                _tables_as_of.clear()
+            _tables_as_of[file] = _schema_version(conn)
+
+    def _open(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=self.busy_timeout_s, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        return _Closing(conn)
+        return conn
+
+    def _connect(self) -> Any:
+        kept = self._kept()
+        if kept is None:
+            return _Closing(self._open())
+        if kept.in_use:
+            kept.forget_settings()  # this one may write them
+            return _Closing(self._open())
+        return kept
+
+    def _kept(self) -> Optional["_Kept"]:
+        """The connection this thread keeps for the store (``one_connection``)."""
+        kept = getattr(_kept_here, "kept", None)
+        return kept if kept is not None and kept.path == self.path else None
+
+    @contextmanager
+    def one_connection(self) -> Iterator[None]:
+        """Every call this thread makes to the store in here goes over one
+        connection, for an answer made of many (the Pulse page asks for
+        dozens of settings alone): in a busy Hermes each SQLite call can wait
+        its turn for the interpreter, and a connection each took it over a
+        second. Each call is still a transaction of its own."""
+        if getattr(_kept_here, "kept", None) is not None:
+            yield  # one is kept already: this store's, or another's it's asked from
+            return
+        kept = _kept_here.kept = _Kept(self.path, self._open())
+        try:
+            yield
+        finally:
+            _kept_here.kept = None
+            kept.conn.close()
 
     # Settings ---------------------------------------------------------------
 
     def get(self, key: str) -> Any:
-        with self._connect() as conn:
-            row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
-        if row is None:
+        kept = self._kept()
+        if kept is not None and not kept.in_use:
+            value = kept.settings().get(key)
+        else:
+            with self._connect() as conn:
+                row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+            value = row["value_json"] if row else None
+        if value is None:
             return DEFAULTS.get(key)
         try:
-            return json.loads(row["value_json"])
+            return json.loads(value)
         except ValueError:
             return DEFAULTS.get(key)
 
@@ -774,6 +850,35 @@ class PulseStore:
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
                 (key, json.dumps(value)),
             )
+
+    def add_daily_tokens(self, key: str, day: str, delta: int) -> int:
+        """Adds ``delta`` tokens to a daily counter setting (``memory_today``,
+        ``followup_today``, ``reserve_today``) for ``day`` in one transaction,
+        starting over when the stored day differs; the new total (notifier 0.255.4)."""
+        delta = int(delta or 0)
+        if delta <= 0:
+            return 0
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+                used = 0
+                if row is not None:
+                    try:
+                        stored = json.loads(row["value_json"])
+                        if isinstance(stored, dict) and stored.get("day") == day:
+                            used = int(stored.get("tokens", 0) or 0)
+                    except (ValueError, TypeError):
+                        used = 0
+                total = used + delta
+                conn.execute("INSERT INTO settings(key, value_json) VALUES(?, ?) "
+                             "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                             (key, json.dumps({"day": day, "tokens": total})))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return total
 
     def excluded_profiles(self) -> list[str]:
         """The other profiles `report_excluded` leaves out, by name (as
@@ -1309,11 +1414,15 @@ class PulseStore:
         return failures
 
     def open_items(self, kind: str = "", limit: int = -1, *, profile: Optional[str] = None,
-                   soonest: bool = False, stale_before: Optional[float] = None) -> list[dict]:
+                   soonest: bool = False, stale_before: Optional[float] = None,
+                   skip_kinds: Sequence[str] = ()) -> list[dict]:
         """Open items, most recently mentioned first, or with ``soonest``
         dated ones soonest due first and then the rest. With ``stale_before``,
-        not the ones ``expire_items(due_before=stale_before)`` would close."""
+        not the ones ``expire_items(due_before=stale_before)`` would close;
+        none of ``skip_kinds``."""
         where, params = "", []
+        if skip_kinds:
+            where, params = where + f"AND kind NOT IN ({','.join('?' * len(skip_kinds))}) ", params + list(skip_kinds)
         if stale_before is not None:
             where, params = where + "AND NOT (due_at IS NOT NULL AND due_at < ? AND mentioned_at < ?) ", \
                 params + [stale_before, stale_before]
@@ -1494,6 +1603,15 @@ class PulseStore:
         with _lock, self._connect() as conn:
             conn.execute("INSERT OR IGNORE INTO followups(item_id, next_check_at, decision, created_at, updated_at) "
                          "VALUES(?,?,?,?,?)", (item_id, next_check_at, decision, now, now))
+
+    def retime_followup(self, item_id: int, *, was: float, next_check_at: float, now: float) -> None:
+        """Moves an item's first check from ``was`` to ``next_check_at`` when
+        it is still waiting at ``was``: never checked, nothing decided, not
+        moved since (notifier aba6ab2)."""
+        with _lock, self._connect() as conn:
+            conn.execute("UPDATE followups SET next_check_at=?, updated_at=? WHERE item_id=? AND checks=0 "
+                         "AND decision='' AND ABS(next_check_at - ?) < 1.0",
+                         (next_check_at, now, item_id, was))
 
     def place_followup(self, item_id: int, *, next_check_at: float, now: float, decision: str) -> None:
         """A check schedule waiting for the item's place (``decision``): a
@@ -1762,13 +1880,15 @@ class PulseStore:
         return [dict(row) for row in rows]
 
     def cards(self, limit: int = 100, without: Sequence[str] = ()) -> list[dict]:
-        """The newest cards, but those of the kinds in ``without`` and those
-        held for a moment (``moment_cards``), newest first: newest by their
+        """The newest cards, but those of the kinds in ``without``, those
+        held for a moment (``moment_cards``) and those folded into another
+        (FOLDED), newest first: newest by their
         last word, so one a pick updated lately is among them however old
         (pulse_picks), listed by when it was made."""
         clause = f" AND kind NOT IN ({','.join('?' * len(without))})" if without else ""
         with self._connect() as conn:
-            rows = conn.execute(f"SELECT * FROM (SELECT * FROM cards WHERE level!=?{clause} "
+            rows = conn.execute(f"SELECT * FROM (SELECT * FROM cards WHERE level!=?{clause} AND id NOT IN "
+                                f"(SELECT card_id FROM card_done WHERE done_by='{FOLDED}') "
                                 "ORDER BY max(coalesce(updated_at, 0), created_at) DESC, id DESC LIMIT ?) "
                                 "ORDER BY created_at DESC, id DESC", (MOMENT, *without, limit)).fetchall()
         return [dict(row) for row in rows]
@@ -1797,6 +1917,32 @@ class PulseStore:
             row = conn.execute("SELECT id FROM cards WHERE kind=? AND item_id=? AND news=?",
                                (kind, item_id, news)).fetchone()
         return int(row["id"]) if row else None
+
+    def retell_card(self, card_id: int, change: dict[str, Any], now: float, *, out: bool) -> bool:
+        """Rewrites an open card with a follow-up's news (``change``: card
+        columns, pulse_learning.retold), unseen and updated now. ``out``:
+        the follow-up reached the user now (a push or the screen), so the card
+        comes to the top as new, out of a Not now's rest or a wait for a
+        moment, as its own card would have. A came-back mark goes: the card
+        says the follow-up now. Whether it was still open (notifier 0.249.7)."""
+        _check_columns(change, CARD_COLUMNS)
+        fields = {key: value for key, value in change.items() if key != "created_at"}
+        if out:
+            fields.update(created_at=now, moment="")
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not _card_open(conn, card_id):
+                    conn.execute("ROLLBACK")
+                    return False
+                rest = ", dismissed_at=NULL, rest_until=NULL" if out else ""
+                conn.execute(f"UPDATE cards SET {', '.join(f'{k}=?' for k in fields)}, updated_at=?, seen_at=NULL, "
+                             f"back='', back_acted_at=NULL{rest} WHERE id=?", (*fields.values(), now, card_id))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return True
 
     def card_for_message(self, kind: str, chat_id: str, message_id: int) -> Optional[int]:
         with self._connect() as conn:
@@ -1919,7 +2065,7 @@ class PulseStore:
                 conn.execute("ROLLBACK")
                 return False
             conn.execute("DELETE FROM card_done WHERE card_id=?", (card_id,))
-            if row["done_by"] in (PULSE, INCIDENT):
+            if row["done_by"] in (PULSE, INCIDENT, FOLDED):
                 conn.execute("UPDATE cards SET put_back_at=? WHERE id=?", (now, card_id))
             conn.execute("DELETE FROM signals WHERE card_id=? AND what=?", (card_id, prefs.DONE))
             conn.execute("UPDATE signals SET weight=MIN(weight, ?) WHERE card_id=? AND what=?",
@@ -1945,6 +2091,97 @@ class PulseStore:
                               now, item_id))
             conn.execute("COMMIT")
         return True
+
+    def mark_brief_line(self, card_id: int, item_id: int, what: str, *, closed_by: str, now: float) -> bool:
+        """Marks a brief's line about ``item_id``, in one transaction:
+        "done" closes the item as done by ``closed_by`` (an open, reminded
+        or expired one, not a fact about a yearly date) and stops its checks,
+        keeping what they were for Undo, as mark_done does for a card;
+        "rest" puts it off (resting_items). False when the line was marked
+        already."""
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM brief_lines WHERE card_id=? AND item_id=?",
+                            (card_id, item_id)).fetchone():
+                conn.execute("ROLLBACK")
+                return False
+            prior = _prior(conn, item_id) if what == "done" else {}
+            if what == "done":
+                # Only the mark that closed the item puts it back on Undo
+                # ("closed"): one on another brief naming it closed nothing.
+                prior["closed"] = conn.execute(
+                    "UPDATE items SET status='done', closed_by=?, closed_at=? WHERE id=? "
+                    "AND status IN ('open', 'reminded', 'expired') AND superseded_at IS NULL "
+                    "AND NOT (kind='fact' AND every_year!='')", (closed_by, now, item_id)).rowcount > 0
+                if prior["closed"]:
+                    conn.execute("UPDATE followups SET next_check_at=NULL, decision='closed', updated_at=? "
+                                 "WHERE item_id=? AND next_check_at IS NOT NULL", (now, item_id))
+            conn.execute("INSERT INTO brief_lines(card_id, item_id, what, at, prior_json) VALUES(?,?,?,?,?)",
+                         (card_id, item_id, what, now, json.dumps(prior)))
+            conn.execute("COMMIT")
+        return True
+
+    def unmark_brief_line(self, card_id: int, item_id: int, *, closed_by: str, now: float) -> bool:
+        """Undo on a brief's line: takes its mark off, and for the "done"
+        that closed the item puts it back as it was while ``closed_by``
+        still holds it closed, and its checks where the mark stopped them;
+        while another brief's line about it is still marked done, the item
+        stays closed and that mark takes over the Undo. False with no mark."""
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT what, prior_json FROM brief_lines WHERE card_id=? AND item_id=?",
+                               (card_id, item_id)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute("DELETE FROM brief_lines WHERE card_id=? AND item_id=?", (card_id, item_id))
+            try:
+                prior = json.loads(row["prior_json"])
+            except ValueError:
+                prior = {}
+            prior = prior if isinstance(prior, dict) else {}
+            other = conn.execute("SELECT card_id FROM brief_lines WHERE item_id=? AND what='done' ORDER BY at, card_id",
+                                 (item_id,)).fetchone() if row["what"] == "done" and prior.get("closed") else None
+            if other is not None:
+                conn.execute("UPDATE brief_lines SET prior_json=? WHERE card_id=? AND item_id=?",
+                             (json.dumps(prior), other["card_id"], item_id))
+                prior = {}
+            if row["what"] == "done" and prior.get("closed") and isinstance(prior.get("status"), str):
+                conn.execute("UPDATE items SET status=?, closed_by=?, closed_at=? WHERE id=? AND closed_by=?",
+                             (prior["status"], str(prior.get("closed_by") or ""), prior.get("closed_at"),
+                              item_id, closed_by))
+            if (row["what"] == "done" and prior.get("closed") and isinstance(prior.get("decision"), str)
+                    and prior["decision"] != "closed"):
+                due = prior.get("next_check_at")
+                conn.execute("UPDATE followups SET decision=?, next_check_at=?, updated_at=? "
+                             "WHERE item_id=? AND decision='closed'",
+                             (prior["decision"], max(float(due), now) if isinstance(due, (int, float)) else None,
+                              now, item_id))
+            conn.execute("COMMIT")
+        return True
+
+    def brief_line_marks(self, card_ids: Sequence[int]) -> dict[int, dict[int, dict]]:
+        """Each of these briefs' marked lines: {card id: {item id: {"what", "at"}}}."""
+        if not card_ids:
+            return {}
+        marks: dict[int, dict[int, dict]] = {}
+        with self._connect() as conn:
+            rows = conn.execute("SELECT card_id, item_id, what, at FROM brief_lines "
+                                f"WHERE card_id IN ({','.join('?' * len(card_ids))})", tuple(card_ids)).fetchall()
+        for row in rows:
+            marks.setdefault(int(row["card_id"]), {})[int(row["item_id"])] = {"what": row["what"],
+                                                                              "at": float(row["at"])}
+        return marks
+
+    def item_statuses(self, item_ids: Sequence[int]) -> dict[int, str]:
+        """Each of these items' status ("open", "done", ...), for the ones there."""
+        if not item_ids:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT id, status FROM items WHERE id IN ({','.join('?' * len(item_ids))})",
+                                tuple(item_ids)).fetchall()
+        return {int(row["id"]): str(row["status"]) for row in rows}
+
 
     def done_marks(self, ids: list[int]) -> dict[int, dict]:
         """Each of these cards' done mark ({done_at, done_by}), for the ones
@@ -2134,12 +2371,16 @@ class PulseStore:
         """Remembered items a card of was swiped away and still rests: while
         the card is away until a time (it comes back as new at that time,
         or, its chat read first, a little after: return_card, end_rest), or
-        for ``rest_s`` after a Not now with no time; and when it was swiped
+        for ``rest_s`` after a Not now with no time, a brief's line put off
+        with Not now included (mark_brief_line); and when it was swiped
         away (the latest)."""
         with self._connect() as conn:
-            rows = conn.execute("SELECT item_id, MAX(dismissed_at) AS at FROM cards WHERE item_id IS NOT NULL "
+            rows = conn.execute("SELECT item_id, MAX(at) AS at FROM ("
+                                "SELECT item_id, dismissed_at AS at FROM cards WHERE item_id IS NOT NULL "
                                 "AND dismissed_at IS NOT NULL AND ((rest_until IS NULL AND dismissed_at >= ?) "
-                                "OR rest_until IS NOT NULL) GROUP BY item_id", (now - rest_s,)).fetchall()
+                                "OR rest_until IS NOT NULL) "
+                                "UNION ALL SELECT item_id, at FROM brief_lines WHERE what='rest' AND at >= ?"
+                                ") GROUP BY item_id", (now - rest_s, now - rest_s)).fetchall()
         return {int(row["item_id"]): float(row["at"]) for row in rows}
 
     def turn_cards(self, kind: Optional[str] = None) -> list[dict]:
@@ -2157,6 +2398,7 @@ class PulseStore:
             dropped = conn.execute(f"DELETE FROM cards WHERE id IN ({marks})", tuple(ids)).rowcount
             conn.execute(f"DELETE FROM card_done WHERE card_id IN ({marks})", tuple(ids))
             conn.execute(f"DELETE FROM card_acts WHERE card_id IN ({marks})", tuple(ids))
+            conn.execute(f"DELETE FROM brief_lines WHERE card_id IN ({marks})", tuple(ids))
             return dropped
 
     def prune_cards(self, keep: int, held_before: float = 0.0) -> int:
@@ -2171,6 +2413,7 @@ class PulseStore:
                 (held_before, keep)).rowcount
             conn.execute("DELETE FROM card_done WHERE card_id NOT IN (SELECT id FROM cards)")
             conn.execute("DELETE FROM card_acts WHERE card_id NOT IN (SELECT id FROM cards)")
+            conn.execute("DELETE FROM brief_lines WHERE card_id NOT IN (SELECT id FROM cards)")
             return dropped
 
     def rate_card(self, card: dict, *, rating: str, reason: str, now: float) -> bool:
@@ -2473,6 +2716,89 @@ class PulseStore:
                 (NOTICED, since, *topics)).fetchall()
         return [dict(row) for row in rows]
 
+    def open_cards_for_item(self, item_id: int, subject: str) -> list[dict]:
+        """The open cards (follow-ups and report items) about an item: by its
+        ``subject``, or by its id on a card with no subject (one from before
+        picks, or a report line with no pick), newest first (notifier 0.249.7)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM cards WHERE kind IN ('followup', ?) "
+                "AND (subject=? OR (item_id=? AND coalesce(subject, '')='')) "
+                "AND id NOT IN (SELECT card_id FROM card_done) "
+                "AND (dismissed_at IS NULL OR rest_until IS NOT NULL) "
+                "AND NOT (coalesce(rating, '')='down' AND coalesce(reason, '')!='wrong_time') "
+                "ORDER BY max(coalesce(updated_at, 0), created_at) DESC, id DESC",
+                (NOTICED, subject, item_id)).fetchall()
+        return [dict(row) for row in rows]
+
+    def merge_near_items(self, now: float) -> list[tuple[int, int]]:
+        """Joins open items that are one thing recorded twice (a recurring
+        cron's runs each read the same mail): the same kind, due the same day,
+        in nearly the same words (``near_same``). The older is superseded by
+        the newer, as a later chat line replacing it does, its checks stopped,
+        and its cards not yet done moved to the newer (their item and
+        subject), so Done on one closes the item standing. Each (old, new)
+        pair. (hermes-conduit-notifier 94744e2, 0099650, MIT.)"""
+        merged: list[tuple[int, int]] = []
+        with _lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute("SELECT id, kind, text, due FROM items WHERE status='open' "
+                                    "AND superseded_at IS NULL AND due!='' AND every_year='' ORDER BY id").fetchall()
+                groups: dict[tuple[str, str], list[Any]] = {}
+                for row in rows:
+                    groups.setdefault((row["kind"], str(row["due"])[:10]), []).append(row)
+                for group in groups.values():
+                    live: list[Any] = []
+                    for newer in group:
+                        for older in [row for row in live if near_same(row["text"], newer["text"])]:
+                            conn.execute("UPDATE items SET superseded_at=?, superseded_by=?, valid_to=? WHERE id=?",
+                                         (now, newer["id"], now, older["id"]))
+                            conn.execute("UPDATE followups SET next_check_at=NULL, decision='closed', updated_at=? "
+                                         "WHERE item_id=? AND next_check_at IS NOT NULL", (now, older["id"]))
+                            conn.execute("UPDATE cards SET item_id=?, subject=CASE WHEN coalesce(subject, '') "
+                                         "IN ('', ?) THEN ? ELSE subject END WHERE (item_id=? OR (item_id IS NULL "
+                                         "AND subject=?)) AND id NOT IN (SELECT card_id FROM card_done)",
+                                         (newer["id"], f"item:{older['id']}", f"item:{newer['id']}", older["id"],
+                                          f"item:{older['id']}"))
+                            # One hop to the item standing, however many times it was joined.
+                            conn.execute("UPDATE items SET superseded_by=? WHERE superseded_by=?",
+                                         (newer["id"], older["id"]))
+                            live.remove(older)
+                            merged.append((int(older["id"]), int(newer["id"])))
+                        live.append(newer)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return merged
+
+    def tie_subject_cards(self) -> int:
+        """Gives a card a pick tied to a remembered item by its subject alone
+        that item's id, so it groups with the item's cards and Done on it
+        closes the item. How many it tied."""
+        with _lock, self._connect() as conn:
+            return conn.execute(
+                "UPDATE cards SET item_id=CAST(substr(subject, 6) AS INTEGER) WHERE item_id IS NULL "
+                "AND kind IN ('followup', ?) AND subject GLOB 'item:[0-9]*' AND substr(subject, 6) NOT GLOB '*[^0-9]*' "
+                "AND CAST(substr(subject, 6) AS INTEGER) IN (SELECT id FROM items) "
+                f"AND {_STILL_UP}", (NOTICED,)).rowcount
+
+    def open_cards_by_item(self) -> dict[int, list[dict]]:
+        """The open follow-ups and report items about a remembered thing,
+        still up or to come, by the item standing for theirs now (what
+        replaced it, a reminded one included; their own once that closed),
+        each list newest first."""
+        found: dict[int, list[dict]] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM cards WHERE kind IN ('followup', ?) AND item_id IS NOT NULL AND {_STILL_UP} "
+                "ORDER BY max(coalesce(updated_at, 0), created_at) DESC, id DESC", (NOTICED,)).fetchall()
+            for row in rows:
+                current = _current(conn, row["item_id"], reminded=True)
+                found.setdefault(current if current is not None else int(row["item_id"]), []).append(dict(row))
+        return found
+
     def open_cards_with(self, subjects: Sequence[str], since: float) -> list[dict]:
         """The open cards (follow-ups and report items) about any of
         ``subjects`` (pulse_picks) made or updated since ``since``, newest first."""
@@ -2532,7 +2858,7 @@ class PulseStore:
                 "SELECT cards.*, candidates.ref AS ref FROM cards LEFT JOIN candidates ON candidates.card_id=cards.id "
                 "WHERE cards.kind=? "
                 f"AND cards.topic IN ({','.join('?' * len(topics))}) "
-                "AND (cards.id IN (SELECT card_id FROM card_done WHERE done_at>=? AND done_by!='incident') "
+                "AND (cards.id IN (SELECT card_id FROM card_done WHERE done_at>=? AND done_by NOT IN ('incident', 'folded')) "
                 "OR (cards.dismissed_at IS NOT NULL AND cards.rest_until IS NULL AND cards.dismissed_at>=?) "
                 "OR (coalesce(cards.rating, '')='down' AND coalesce(cards.reason, '')!='wrong_time' "
                 "AND coalesce(cards.rated_at, cards.created_at)>=?))",
@@ -2767,6 +3093,37 @@ def same_text(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+# A word that tells one thing from another (``near_same``): three letters or
+# more, or any number; accents and case aside.
+_WORD = re.compile(r"\w+")
+NEAR_MIN_WORDS = 3
+
+
+def _words(text: Any) -> set[str]:
+    plain = unicodedata.normalize("NFKD", text if isinstance(text, str) else "").casefold()
+    plain = "".join(char for char in plain if not unicodedata.combining(char))
+    return {word for word in _WORD.findall(plain) if len(word) >= 3 or any(char.isdigit() for char in word)}
+
+
+def near_same(one: Any, two: Any) -> bool:
+    """Whether two items' words say the same thing, one perhaps with more
+    detail: every telling word of the shorter is in the longer, it has at
+    least NEAR_MIN_WORDS of them, and the longer adds at most half as many
+    again (detail, not a second task). So "Pay rent" never matches "Pay rent
+    for the garage", invoice 1234 never matches invoice 1235, and "Email the
+    report" never matches "Email the report and book the meeting room".
+    (hermes-conduit-notifier 94744e2, 0099650, MIT.)"""
+    a, b = sorted((_words(one), _words(two)), key=len)
+    return len(a) >= NEAR_MIN_WORDS and a <= b and len(b - a) <= len(a) / 2
+
+
+def same_day(one: Any, two: Any) -> bool:
+    """Whether two items' due dates ("YYYY-MM-DD", with a time or not) fall
+    on the same day; False when either has none."""
+    one, two = (value[:10] if isinstance(value, str) else "" for value in (one, two))
+    return bool(one) and one == two
+
+
 def same_thing(row: Any) -> list[tuple[str, Any]]:
     """What a candidate is about: its remembered item, and its text."""
     keys: list[tuple[str, Any]] = [("item", row["item_id"])] if row["item_id"] is not None else []
@@ -2953,6 +3310,13 @@ def _prior(conn: sqlite3.Connection, item_id: int) -> dict[str, Any]:
     return {**(dict(item) if item else {}), **(dict(check) if check else {})}
 
 
+# A card still up or to come: not done, not put away for good, not rated not useful, not put back with Undo.
+_STILL_UP = ("cards.id NOT IN (SELECT card_id FROM card_done) "
+             "AND (cards.dismissed_at IS NULL OR cards.rest_until IS NOT NULL) "
+             "AND NOT (coalesce(cards.rating, '')='down' AND coalesce(cards.reason, '')!='wrong_time') "
+             "AND cards.put_back_at IS NULL")
+
+
 def _card_open(conn: sqlite3.Connection, card_id: int) -> bool:
     """Whether a card is still open, as open_cards_about counts it: there,
     not marked done, not put away for good, not rated not useful."""
@@ -2991,6 +3355,65 @@ class _Closing:
 
     def __exit__(self, *exc: Any) -> None:
         self._conn.close()
+
+
+class _Kept:
+    """The connection a thread keeps for a while (``PulseStore.one_connection``),
+    lent to one ``with`` block at a time."""
+
+    # How long the settings read at once stand in for reading each: long
+    # enough for one answer, and no wait inside it is told an old one.
+    SETTINGS_S = 1.0
+
+    def __init__(self, path: Path, conn: sqlite3.Connection) -> None:
+        self.path = path
+        self.conn = conn
+        self.in_use = False
+        self._settings: dict[str, str] = {}
+        self._as_of: Optional[tuple[float, int]] = None
+
+    def __enter__(self) -> sqlite3.Connection:
+        self.in_use = True
+        return self.conn
+
+    def __exit__(self, *exc: Any) -> None:
+        self.in_use = False
+        if self.conn.in_transaction:  # as closing it would
+            self.conn.rollback()
+
+    def forget_settings(self) -> None:
+        self._as_of = None
+
+    def settings(self) -> dict[str, str]:
+        """Every setting's JSON, read again once this connection wrote anything."""
+        now, writes = time.monotonic(), self.conn.total_changes
+        if self._as_of is None or self._as_of[1] != writes or now - self._as_of[0] >= self.SETTINGS_S:
+            self._settings = dict(map(tuple, self.conn.execute("SELECT key, value_json FROM settings")))
+            self._as_of = (time.monotonic(), writes)
+        return self._settings
+
+
+# The connection each thread keeps (``PulseStore.one_connection``).
+_kept_here = threading.local()
+
+
+def _file(path: Path) -> Optional[tuple[str, int, int]]:
+    """Which file ``path`` is now, so one made anew after a wipe isn't taken for it; None when there's no telling."""
+    try:
+        real = os.path.realpath(path)
+        found = os.stat(real)
+    except OSError:
+        return None
+    return (real, found.st_dev, found.st_ino) if found.st_ino else None
+
+
+def _schema_version(conn: sqlite3.Connection) -> int:
+    """SQLite's count of the changes made to the file's tables, by any process."""
+    return conn.execute("PRAGMA schema_version").fetchone()[0]
+
+
+# Each store file's ``_schema_version`` once this process had set its tables up.
+_tables_as_of: dict[tuple[str, int, int], int] = {}
 
 
 def open_store(home: Path) -> PulseStore:

@@ -226,16 +226,91 @@ def add_card(pulse_store: store.PulseStore, *, kind: str, item: dict, level_name
     it was due as it came up, which its signals carry; ``looked``: what the
     turn that told it looked up (pulse_tools labels), for its Why? too.
     ``pick``: the news's pick (pulse_picks), which the card keeps for the
-    app to draw; its subject is the item."""
+    app to draw; its subject is the item.
+
+    One open card per thing (hermes-conduit-notifier 0.249.7, MIT): an open
+    card about the item already (by its subject, or by its id on a card with
+    none), a report's or an earlier follow-up's, takes the news instead of a
+    second card beside it (``retold``), so a reminder never shows under both
+    Today and Overdue."""
     existing = pulse_store.card_for(kind, item["id"], news)
     if existing is not None:
         return existing
-    return pulse_store.add_card({
+    subject = f"item:{item['id']}"
+    row = {
         "kind": kind, "item_id": item["id"], "level": level_name, "title": _clip(item["text"], 300),
         "quote": _clip(item["evidence"], 300), "news": news, "why": why, "profile": item["profile"],
         "chat_id": item["chat_id"], "chat_title": _clip(chat_title, 120), "message_id": item["message_id"],
         "created_at": now, "learned": factor_json(learned), "place": place, "band": band,
-        "looked": looked_json(looked), "look": picks.dumps(pick), "subject": f"item:{item['id']}"})
+        "looked": looked_json(looked), "look": picks.dumps(pick), "subject": subject}
+    cards = pulse_store.open_cards_for_item(item["id"], subject)
+    # One whose Do it is still being followed takes it first, as fold_item_cards keeps it.
+    acting = pulse_store.acted_at([int(card["id"]) for card in cards]) if cards else {}
+    cards.sort(key=lambda card: int(card["id"]) not in acting)
+    for n, card in enumerate(cards):
+        if pulse_store.retell_card(int(card["id"]), retold(card, row, pick), now, out=level_name in OUT_LEVELS):
+            # The item's other open cards fold into it: one card says it (notifier 94744e2).
+            fold_cards(pulse_store, cards[n + 1:], now)
+            return int(card["id"])
+    return pulse_store.add_card(row)
+
+
+FOLDED = store.FOLDED
+
+
+def fold_cards(pulse_store: store.PulseStore, cards: Sequence[dict], now: float) -> int:
+    """Puts these cards away as folded into another card about the same
+    thing (store.FOLDED): no item closes, nothing is learned, and the feed
+    leaves them out. How many it folded."""
+    return sum(1 for card in cards if pulse_store.mark_done(int(card["id"]), None, closed_by="", now=now, by=FOLDED))
+
+
+def fold_item_cards(pulse_store: store.PulseStore, now: float) -> int:
+    """One open card per remembered thing (hermes-conduit-notifier 94744e2,
+    MIT): items recorded twice are joined first (store.merge_near_items),
+    then each item's open follow-ups and report items fold into one: the one
+    whose Do it is still being followed, else the newest. Catches what came
+    in before the rule held and what slipped past it. How many cards it
+    folded."""
+    pulse_store.tie_subject_cards()
+    pulse_store.merge_near_items(now)
+    groups = [cards for cards in pulse_store.open_cards_by_item().values() if len(cards) > 1]
+    if not groups:
+        return 0
+    acting = pulse_store.acted_at([int(card["id"]) for cards in groups for card in cards])
+    folded = 0
+    for cards in groups:
+        keep = next((card for card in cards if int(card["id"]) in acting), cards[0])
+        folded += fold_cards(pulse_store, [card for card in cards if card is not keep], now)
+    return folded
+
+
+# A follow-up told at these levels reached the user now; at "brief" it waits for the morning brief.
+OUT_LEVELS = ("push", "screen")
+
+
+def retold(card: dict, row: dict[str, Any], pick: Optional[dict]) -> dict[str, Any]:
+    """The columns a follow-up's news (``row``, the card it would have made,
+    with ``pick``) rewrites on ``card``, an open card about the same item:
+    its words, look and Why?, as a report's pick updates a card
+    (pulse_picks.updated_card), keeping its kind and heading. Told out loud,
+    it also takes the follow-up's level and stands on its own, out of any
+    brief that brought it, as the follow-up's card would have."""
+    change = {key: row[key] for key in ("news", "why", "learned", "place", "band", "looked")}
+    change.update(picks.updated_card(card, pick, row["subject"]) if pick is not None else {"look": ""})
+    if not card.get("subject"):
+        # One with no subject yet (from before picks, or a report line with
+        # no pick) takes the item's, so a later pick about it is held for it.
+        change["subject"] = row["subject"]
+    if card.get("item_id") is None:
+        # One tied to the item by its subject alone takes its id now, so Done
+        # on it closes the item (not only on the next tick's tie_subject_cards).
+        change["item_id"] = row["item_id"]
+    # A pick's words are its news; the follow-up's own (a week-old ask's included) say it best.
+    change["news"] = row["news"]
+    if row["level"] in OUT_LEVELS:
+        change.update(level=row["level"], brief="")
+    return change
 
 
 def looked_json(looked: Sequence[str]) -> str:
@@ -264,13 +339,14 @@ def factor_entry(factor: Any) -> Optional[dict]:
 
 
 # A report or brief as it reached the Pulse chat, on the Pulse screen too.
-TURN_KINDS = ("report", "brief")
+BRIEF = "brief"
+TURN_KINDS = ("report", BRIEF)
 TURN_NEWS_LIMIT = 6000
 
 
 def add_turn_card(pulse_store: store.PulseStore, *, kind: str, chat_id: str, chat_title: str, turn: Any,
                   level_name: str, why: str, now: float, brief: str = "", looked: Sequence[str] = (),
-                  look: Optional[dict] = None) -> Optional[int]:
+                  look: Optional[dict] = None, text: Optional[str] = None) -> Optional[int]:
     """The card for a delivered report or brief turn (``turn`` is its
     pulse_hermes.TurnRows), once: the one already there for that reply.
     ``brief``: a brief's attempt item id, which its held cards carry too.
@@ -281,7 +357,7 @@ def add_turn_card(pulse_store: store.PulseStore, *, kind: str, chat_id: str, cha
     existing = pulse_store.card_for_message(kind, turn.session_id, turn.reply_id)
     if existing is not None:
         return existing
-    news = turn.reply.strip()  # its lines and lists kept, unlike a follow-up's one-line news
+    news = (text or turn.reply).strip()  # its lines and lists kept, unlike a follow-up's one-line news
     if len(news) > TURN_NEWS_LIMIT:
         news = news[:TURN_NEWS_LIMIT - 1] + "…"
     return pulse_store.add_card({
@@ -388,9 +464,30 @@ def add_noticed_cards(pulse_store: store.PulseStore, *, turn: Any, lines: list[t
                        message_id=turn.reply_id, chat_title=_clip(chat_title, 120))
         pick = picks.loads(looks[n]) if n < len(looks) else None
         subject = subjects[n] if n < len(subjects) else ""
+        if item is not None and not subject:
+            # A line about a remembered item is about it, pick or not
+            # (notifier 94744e2), so the open-card rule below holds it.
+            subject = f"{picks.ITEM_SUBJECT}{item['id']}"
         link = links[n] if n < len(links) else None
         if pick is None and looks:
             counted.append("plain:no_pick")  # it came up with no pick behind it
+        if pick is None and item is not None:
+            row["subject"] = subject
+            action, target, _ = picks.resolve(pulse_store, {}, subject, now, closes)
+            if action == picks.DROP:
+                # Its card from the last day says it still.
+                counted.append("held_open_subject")
+                continue
+            if action == picks.UPDATE and target is not None and pulse_store.acted_at([target]):
+                # Its card whose Do it is being followed stays (fold_item_cards):
+                # the line's words go on it, plain, rather than on a card that folds.
+                if all(t != target for t, _ in updates):
+                    updates.append((target, {"news": row["news"], "why": row["why"], "subject": subject, "look": "",
+                                             "item_id": item["id"], "fallback": row, "link": link}))
+                    counted.append("update")
+                continue
+            # An older open card about it folds into this one on the next tick
+            # (fold_item_cards): the line's words come up as new.
         if pick is not None:
             row.update(look=picks.dumps(pick), subject=subject, news=_clip(picks.news(pick), NOTICED_NEWS_LIMIT))
             action, target, why = picks.resolve(pulse_store, pick, subject, now, closes)
@@ -554,6 +651,67 @@ def dismiss(pulse_store: store.PulseStore, card_id: Any, dismissed: Any, *, now:
     if not isinstance(dismissed, bool):
         raise Invalid("dismissed")
     return pulse_store.dismiss_card(card["id"], dismissed, now, rest_until if dismissed else None)
+
+
+# A morning brief's lines -----------------------------------------------------
+# Done and Not now on the brief's lines (hermes-conduit-notifier 0.253.0, MIT,
+# (c) 2026 Hermes Conduit contributors).
+
+BRIEF_LINE_DONE_BY = "user: done in the morning brief"
+BRIEF_LINE_MARKS = ("done", "rest")
+
+
+def brief_line_items(card: dict) -> list[int]:
+    """The remembered items a brief card's lines name (pulse_brief.look's
+    today_items and open_items)."""
+    facts = (picks.loads(card.get("look")) or {}).get("facts") or {}
+    named = [*(facts.get("today_items") or []), *(facts.get("open_items") or [])]
+    return [value for value in named if isinstance(value, int) and not isinstance(value, bool)]
+
+
+def mark_brief_line(pulse_store: store.PulseStore, card_id: Any, item_id: Any, mark: Any, *, now: float) -> bool:
+    """Done or Not now on a morning brief's line about a remembered item, or
+    Undo (``mark`` None); whether it changed. Done closes the item as done
+    and stops its checks, as Done on its card would; Not now keeps it out of
+    the brief and the report for a week, unless it comes up in a chat again,
+    as a plain Not now on its card would (pulse_report.DISMISS_REST_S).
+    Neither teaches anything: a line isn't a card Pulse chose to bring up.
+    Undo puts the item and its checks back as they were. Only an item the
+    brief's own lines name."""
+    card = pulse_store.card(card_id) if isinstance(card_id, int) and not isinstance(card_id, bool) else None
+    if card is None or card["kind"] != BRIEF:
+        raise Invalid("card")
+    if not isinstance(item_id, int) or isinstance(item_id, bool) or item_id not in brief_line_items(card):
+        raise Invalid("item")
+    if mark is None:
+        return pulse_store.unmark_brief_line(card["id"], item_id, closed_by=BRIEF_LINE_DONE_BY, now=now)
+    if mark not in BRIEF_LINE_MARKS:
+        raise Invalid("mark")
+    return pulse_store.mark_brief_line(card["id"], item_id, mark, closed_by=BRIEF_LINE_DONE_BY, now=now)
+
+
+def brief_line_states(pulse_store: store.PulseStore, cards: Sequence[dict]) -> dict[int, dict[str, dict]]:
+    """For each brief card among ``cards`` whose lines name items, each
+    named item's state by its id as text: {"what": "done" or "rest", "at",
+    "by": "user"} for a line marked on the Pulse screen, or {"what":
+    "done", "by": "pulse"} for an item closed as done elsewhere (a chat, its
+    card); an item still open has none."""
+    named = {card["id"]: brief_line_items(card) for card in cards if card["kind"] == BRIEF}
+    named = {card_id: ids for card_id, ids in named.items() if ids}
+    if not named:
+        return {}
+    marks = pulse_store.brief_line_marks(list(named))
+    statuses = pulse_store.item_statuses(sorted({item for ids in named.values() for item in ids}))
+    states: dict[int, dict[str, dict]] = {}
+    for card_id, ids in named.items():
+        for item in ids:
+            mark = marks.get(card_id, {}).get(item)
+            # Done since it was put off (a chat, its card) shows as done.
+            if mark is not None and not (mark["what"] == "rest" and statuses.get(item) == "done"):
+                states.setdefault(card_id, {})[str(item)] = {**mark, "by": store.USER}
+            elif statuses.get(item) == "done":
+                states.setdefault(card_id, {})[str(item)] = {"what": "done", "by": store.PULSE}
+    return states
 
 
 # Rating -----------------------------------------------------------------------

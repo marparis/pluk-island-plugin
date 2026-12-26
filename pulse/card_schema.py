@@ -1,4 +1,4 @@
-# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.238.1, card_schema.py).
+# Taken from Hermes Conduit's notifier plugin (hermes-conduit-notifier v0.350.6, card_schema.py; card schema 9).
 # MIT License, Copyright (c) 2026 Hermes Conduit contributors: see LICENSE-CONDUIT in this folder.
 """Conduit's rich cards: maps, places, stats, charts, forecasts, comparisons,
 steps, media, contacts and statuses, and the board kinds (tables, timelines,
@@ -84,24 +84,76 @@ MAX_CARDS: int = DEFINITION["max_cards"]
 VERSION: int = DEFINITION["version"]
 
 
-def tool_parameter(description: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def tool_parameter(description: str, extra: dict[str, Any] | None = None, *,
+                   fields_on_request: bool = False) -> dict[str, Any]:
     """The ``cards`` parameter of a tool: a short list of cards. A diff card
     takes its changes as ``inputs.diff`` (a patch, a patch file or two
     texts), which normalizing reads into the card's diff, and a review card
     its options as ``inputs.review`` (pages and pictures), which the tool
     keeps on the host before normalizing (show_tool). ``extra`` adds
     card types the tool fills in itself before normalizing (conduit_show's
-    saved templates), each named by its field."""
+    saved templates), each named by its field.
+
+    With ``fields_on_request``, each card field says only what it is (its
+    kind and description, not what's inside it): the full shape is the
+    tool's to answer when asked (``field_shapes``), so a model pays for the
+    fields it fills, not for all of them on every request (notifier#1476)."""
+    properties = _card_properties(extra)
+    if fields_on_request:
+        properties = {name: (spec if name in WHOLE_FIELDS else _outline(spec)) for name, spec in properties.items()}
+    return {"type": "array", "maxItems": MAX_CARDS, "description": description,
+            "items": {**CARD_SCHEMA, "properties": properties}}
+
+
+# Card fields whose whole schema stays in the outline: small, and needed on every card.
+WHOLE_FIELDS = frozenset({"type", "title", "live", "ranked"})
+# What an outline keeps of a field's schema: what it is and its limits, never what's inside it.
+_OUTLINE_KEYS = ("type", "description", "enum", "maxItems", "minItems", "maxLength", "minimum", "maximum")
+
+
+def _card_properties(extra: dict[str, Any] | None = None) -> dict[str, Any]:
     properties = {**CARD_SCHEMA["properties"], "diff": DEFINITION["inputs"]["diff"],
                   "review": DEFINITION["inputs"]["review"], **(extra or {})}
     if extra:
         kind = properties["type"]
         properties["type"] = {**kind, "enum": [*kind["enum"], *extra]}
-    return {"type": "array", "maxItems": MAX_CARDS, "description": description,
-            "items": {**CARD_SCHEMA, "properties": properties}}
+    return properties
 
 
-def normalize_cards(value: Any, notes: list[str] | None = None) -> list[dict[str, Any]]:
+def _outline(spec: Any) -> Any:
+    """A field's schema without what's inside it. An array still says what
+    its items are (providers refuse an array without ``items``)."""
+    if not isinstance(spec, dict):
+        return spec
+    outline = {key: spec[key] for key in _OUTLINE_KEYS if key in spec}
+    if spec.get("type") == "array":
+        items = spec.get("items") if isinstance(spec.get("items"), dict) else {}
+        outline["items"] = {key: items[key] for key in ("type", "enum") if key in items} or {"type": "object"}
+    return outline
+
+
+def outlined_fields(extra: dict[str, Any] | None = None) -> list[str]:
+    """The card fields an outline leaves the inside of out, in schema order."""
+    return [name for name, spec in _card_properties(extra).items()
+            if name not in WHOLE_FIELDS and _outline(spec) != spec]
+
+
+def field_shapes(names: Any, extra: dict[str, Any] | None = None,
+                 notes: list[str] | None = None) -> dict[str, Any]:
+    """The whole schema of each card field in ``names``, by name. A name that
+    isn't a card field is left out, with a note."""
+    properties = _card_properties(extra)
+    shapes: dict[str, Any] = {}
+    for name in names if isinstance(names, list) else [names]:
+        if isinstance(name, str) and name in properties:
+            shapes[name] = properties[name]
+        elif notes is not None:
+            notes.append(f"card_fields: {name!r} isn't a card field, left out")
+    return shapes
+
+
+def normalize_cards(value: Any, notes: list[str] | None = None,
+                    indices: list[int] | None = None) -> list[dict[str, Any]]:
     """The valid cards in ``value``, normalized; invalid ones are dropped.
 
     With ``notes``, each thing dropped or cut is added to it as a line the
@@ -124,11 +176,14 @@ def normalize_cards(value: Any, notes: list[str] | None = None) -> list[dict[str
         if "live" in card:
             if card["live"] in live:
                 del card["live"]
+                card.pop("frames", None)
                 if notes is not None:
                     notes.append(f"cards[{index}].live: another card has that name, left out")
             else:
                 live.add(card["live"])
         cards.append(card)
+        if indices is not None:
+            indices.append(index)
     return cards
 
 
@@ -154,7 +209,8 @@ def _prepared(raw: Any, notes: list[str] | None = None, path: str = "card") -> A
     null keeps its place in the row: a string stays as it is (an empty one
     is \u2013), a number becomes its digits, anything else is \u2013. A diff
     card's changes (inputs.diff) read into its files and hunks
-    (``read_diff``)."""
+    (``read_diff``). A media card's shorthand string or item ``media`` path
+    expanded into an image item."""
     if not isinstance(raw, dict) or not isinstance(raw.get("type"), str):
         return raw
     # The kind as _normalize will match it, cleaned, so a hidden character
@@ -162,8 +218,19 @@ def _prepared(raw: Any, notes: list[str] | None = None, path: str = "card") -> A
     kind = clean_text(raw["type"]).lower()
     if kind == "diff":
         return _prepared_diff(raw, notes, path)
-    if kind != "table":
-        return raw
+    if kind == "media":
+        return _prepared_media(raw)
+    if kind == "composed" and isinstance(raw.get("sections"), list):
+        # A table among its elements, as a table card's.
+        return {**raw, "sections": [
+            {**section, "items": [_with_cells(item) if isinstance(item, dict) else item for item in section["items"]]}
+            if isinstance(section, dict) and isinstance(section.get("items"), list) else section
+            for section in raw["sections"]]}
+    return _with_cells(raw) if kind == "table" else raw
+
+
+def _with_cells(raw: dict[str, Any]) -> dict[str, Any]:
+    """A table's cells as texts, numbers as they'd be written."""
     table = raw.get("table")
     if not isinstance(table, dict):
         return raw
@@ -173,6 +240,29 @@ def _prepared(raw: Any, notes: list[str] | None = None, path: str = "card") -> A
     if isinstance(table.get("rows"), list):
         table["rows"] = [[_cell(cell) for cell in row] if isinstance(row, list) else row for row in table["rows"]]
     return {**raw, "table": table}
+
+
+def _prepared_media(raw: dict[str, Any]) -> dict[str, Any]:
+    """Expand shorthand local-image forms on a media card: a string ``media``
+    field (``"media": "/path/shot.png"``), a string entry in the ``media``
+    list, or an item naming ``media`` instead of ``url``."""
+    media = raw.get("media")
+    if isinstance(media, str):
+        return {**raw, "media": [{"kind": "image", "url": media}]}
+    if not isinstance(media, list):
+        return raw
+    expanded = []
+    changed = False
+    for item in media:
+        if isinstance(item, str):
+            expanded.append({"kind": "image", "url": item})
+            changed = True
+        elif isinstance(item, dict) and "url" not in item and isinstance(item.get("media"), str):
+            expanded.append({**item, "url": item["media"], "kind": item.get("kind") or "image"})
+            changed = True
+        else:
+            expanded.append(item)
+    return {**raw, "media": expanded} if changed else raw
 
 
 _BLANK = "\u2013"
@@ -237,6 +327,17 @@ def _normalize(schema: dict[str, Any], value: Any, path: str = "", notes: list[s
         if not isinstance(value, str):
             _note(notes, f"{path}: not text")
             return _INVALID
+        if schema.get("format") == "code":
+            # A card's code keeps its line breaks and tabs: never trimmed.
+            text = _clean_code(value)
+            limit = schema.get("maxLength")
+            if not text.strip():
+                _note(notes, f"{path}: empty")
+                return _INVALID
+            if limit is not None and len(text) > limit:
+                _note(notes, f"{path}: over {limit} characters")
+                return _INVALID
+            return text
         if schema.get("format") == "line":
             # A line of code or text keeps its spaces: never trimmed.
             text = _clean_line(value)
@@ -258,6 +359,20 @@ def _normalize(schema: dict[str, Any], value: Any, path: str = "", notes: list[s
                 _note(notes, f"{path}: not a link (http or https, no spaces, quotes or brackets)")
                 return _INVALID
             return text
+        if schema.get("format") == "media-uri":
+            if _URI.match(text):
+                if limit is not None and len(text) > limit:
+                    _note(notes, f"{path}: over {limit} characters")
+                    return _INVALID
+                return text
+            local = normalize_local_media(text, limit=None)
+            if local is not None:
+                if limit is not None and len(local) > limit:
+                    _note(notes, f"{path}: over {limit} characters")
+                    return _INVALID
+                return local
+            _note(notes, f"{path}: not an https link or local image path (png, jpg, jpeg, gif, webp, bmp or ico)")
+            return _INVALID
         if limit is not None and len(text) > limit:
             _note(notes, f"{path}: cut to {limit} characters")
             text = text[:limit].rstrip()
@@ -308,10 +423,25 @@ def clean_text(text: str) -> str:
     return _cleaned(text, "").strip()
 
 
+def clean_typed(text: str) -> str:
+    """What a user typed into a card's text field, as the card runtime's
+    cleanTyped keeps it: line breaks and the spaces at its ends stay, other
+    control characters become spaces and hidden ones are dropped."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(_cleaned(line, "") for line in lines)
+
+
 def _clean_line(text: str) -> str:
     """Control characters become spaces; a hidden one becomes \ufffd, so a
     line of code shows where one was and a copied patch doesn't hide it."""
     return _cleaned(text, "\ufffd")
+
+
+def _clean_code(text: str) -> str:
+    """Line breaks and tabs stay, other control characters become spaces and
+    hidden ones are dropped, so code reads as what runs."""
+    return "".join(char if char in "\n\t" else " " if unicodedata.category(char) == "Cc" else "" if char in _HIDDEN
+                   else char for char in text.replace("\r\n", "\n"))
 
 
 def _cleaned(text: str, hidden: str) -> str:
@@ -322,10 +452,10 @@ def _cleaned(text: str, hidden: str) -> str:
 # Each type's own field; a card keeps it and the shared fields, and nothing else.
 _TYPE_FIELDS = {"map": ("places", "route"), "place": ("places",), "places": ("places",), "stats": ("stats",),
                 "chart": ("chart",), "weather": ("weather",), "comparison": ("options",), "steps": ("steps", "needs"),
-                "media": ("media",), "contact": ("people",), "status": ("status",), "table": ("table",),
+                "media": ("media", "frames"), "contact": ("people",), "status": ("status",), "table": ("table",),
                 "timeline": ("timeline",), "checklist": ("checklist",), "list": ("list", "ranked"),
                 "progress": ("progress",), "callout": ("callout",), "diff": ("diff",), "review": ("review",),
-                "composed": ("sections",)}
+                "composed": ("sections", "frames", "state", "code")}
 PLACE_TYPES = ("map", "place", "places")
 # The information cards (plugin 0.46+), media and contacts, and statuses
 # (0.47+): a Conduit draws each group only when its exchange names it.
@@ -342,9 +472,23 @@ DIFF_FEATURE = "diff-cards"
 # Composed cards, and buttons on any card (plugin 0.140+, issue 1946).
 COMPOSED_TYPES = ("composed",)
 COMPOSED_FEATURE = "composed-cards"
+# A composed card's state, code and bindings, the inputs and run buttons
+# they drive, and nested sections: drawn by a Conduit saying this.
+CARD_CODE_FEATURE = "card-code"
 # Options to look at and mark: a quick pick or a design review (plugin 0.147+).
 REVIEW_TYPES = ("review",)
 REVIEW_FEATURE = "review-cards"
+# Gateway-local images inside media and composed cards (notifier#1633, hermes-conduit#4701).
+# Charts and tables among a composed card's elements, the chart kinds past
+# the first four, and a chart's labels past 24 (schema version 9).
+CHARTS_FEATURE = "card-charts"
+_OLD_CHARTS = {"line": "line", "bar": "bar", "area": "area", "pie": "pie", "donut": "pie"}
+_OLD_LABELS = 24
+LOCAL_MEDIA_FEATURE = "local-card-media"
+LIVE_FRAMES_FEATURE = "live-card-frames"
+MEDIA_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico")
+_LOCAL_MEDIA_BANNED = re.compile(r"[\"'`\\<>{}]")
+_WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:[/\\]")
 FEATURE_TYPES = {"info-cards": INFO_TYPES, "media-cards": MEDIA_TYPES, "live-cards": LIVE_TYPES,
                  BOARD_FEATURE: BOARD_TYPES, DIFF_FEATURE: DIFF_TYPES, COMPOSED_FEATURE: COMPOSED_TYPES,
                  REVIEW_FEATURE: REVIEW_TYPES}
@@ -375,6 +519,13 @@ def _apply_rules(card: dict[str, Any], raw: dict[str, Any], notes: list[str] | N
     # Buttons and fields are checked over the whole card (ids, the one
     # primary), sections first, then the foot's actions.
     controls = _Controls()
+    # State first, so a field's value bind can name only a value the card has.
+    if "state" in card:
+        card["state"] = _state_rules(card["state"], f"{path}.state", notes)
+        if not card["state"]:
+            del card["state"]
+    controls.states = {entry["name"] for entry in card.get("state", [])}
+    controls.has_code = "code" in card
     if kind == "composed":
         sections = _composed_rules(card["sections"], controls, f"{path}.sections", notes)
         if not sections:
@@ -388,12 +539,33 @@ def _apply_rules(card: dict[str, Any], raw: dict[str, Any], notes: list[str] | N
             card["actions"] = actions
         else:
             del card["actions"]
+    if controls.code and "code" not in card:
+        # With no code, no function runs: an on and a run button go, and a
+        # bind stays only when there is state for it to read.
+        card = _without_handlers(card, notes, path)
+        if "state" not in card:
+            card = _without_binds(card, notes, path)
+        if kind == "composed" and not card["sections"]:
+            _note(notes, f"{path}.sections: no element is left")
+            return None
+    if "frames" in card:
+        if not card.get("live"):
+            del card["frames"]
+            _note(notes, f"{path}.frames: only kept on a live card, left out")
+        else:
+            frames = [frame for frame in card["frames"] if is_local_media(frame["url"])]
+            if len(frames) < len(card["frames"]):
+                _note(notes, f"{path}.frames: non-local frame urls were left out")
+            if frames:
+                card["frames"] = frames
+            else:
+                del card["frames"]
     if kind in PLACE_TYPES:
         return _place_rules(card, raw, path, notes)
     if kind == "chart":
         chart = _chart_rules(card["chart"], f"{path}.chart", notes)
         if chart is None:
-            _note(notes, f"{path}.chart: no series has one value per label (a pie needs one, never negative)")
+            _note(notes, f"{path}.chart: {_NO_SERIES}")
             return None
         card["chart"] = chart
     elif kind == "weather":
@@ -424,9 +596,23 @@ def _apply_rules(card: dict[str, Any], raw: dict[str, Any], notes: list[str] | N
         if "source" not in card:
             _note(notes, f"{path}.source: a media card needs it")
             return None
-        # The phone loads media over https only.
-        media = [item for item in card["media"] if _is_https(item["url"])]
-        if len(media) < len(card["media"]):
+        # The phone loads media over https, or gateway-local images through the gateway.
+        media = []
+        dropped_non_https = False
+        dropped_local_non_image = False
+        for item in card["media"]:
+            if _is_https(item["url"]):
+                media.append(item)
+            elif is_local_media(item["url"]):
+                if item["kind"] == "image":
+                    media.append(item)
+                else:
+                    dropped_local_non_image = True
+            else:
+                dropped_non_https = True
+        if dropped_local_non_image:
+            _note(notes, f"{path}.media: local paths are for images only, those were left out")
+        if dropped_non_https:
             _note(notes, f"{path}.media: an item's url isn't https, those were left out")
         card["media"] = media
         if not card["media"]:
@@ -437,6 +623,8 @@ def _apply_rules(card: dict[str, Any], raw: dict[str, Any], notes: list[str] | N
                     _note(notes, f"{path}.media: artwork goes with video or audio over https, left out")
             if item["kind"] == "image" and item.pop("duration", None) is not None:
                 _note(notes, f"{path}.media: an image has no duration, left out")
+            if not is_local_media(item["url"]) and item.pop("mtime", None) is not None:
+                _note(notes, f"{path}.media: mtime goes with a local image, left out")
     elif kind == "contact":
         for person in card["people"]:
             # Named by name: people the schema left out are gone by now.
@@ -456,20 +644,8 @@ def _apply_rules(card: dict[str, Any], raw: dict[str, Any], notes: list[str] | N
                 del person["photo"]
                 _note(notes, f"{who}.photo: not https, left out")
     elif kind == "table":
-        table = card["table"]
-        width = len(table["columns"])
-        rows = []
-        for index, row in enumerate(table["rows"]):
-            if len(row) == width:
-                rows.append(row)
-            else:
-                # Rows the schema left out are gone by now, so the row is
-                # named by its first cell rather than a place that moved.
-                _note(notes, f"{path}.table.rows: the row starting \"{row[0] if row else ''}\" has {len(row)} cells "
-                             f"for {width} columns, left out")
-        if not rows:
+        if not _table_rules(card["table"], f"{path}.table", notes):
             return None
-        table["rows"] = rows
     elif kind == "checklist":
         seen: set[str] = set()
         items = []
@@ -508,15 +684,45 @@ def _apply_rules(card: dict[str, Any], raw: dict[str, Any], notes: list[str] | N
 # --- Composed cards: sections of elements, and buttons on any card ------------
 
 # Each element kind's own fields, and those it needs.
-_ELEMENT_FIELDS = {"text": ("text", "role", "tone"), "metric": ("value", "label", "change", "tone"),
-                   "badge": ("text", "tone"), "icon": ("symbol", "tone"), "image": ("url", "label"),
-                   "progress": ("progress", "label", "tone"), "divider": (),
-                   "field": ("id", "input", "label", "value", "lines", "options", "min", "max", "placeholder"),
-                   "button": ("label", "action", "id", "target", "symbol", "style", "confirm")}
+_ELEMENT_FIELDS = {"text": ("text", "role", "tone", "bind"), "metric": ("value", "label", "change", "tone", "bind"),
+                   "badge": ("text", "tone", "bind"), "icon": ("symbol", "tone", "bind"),
+                   "image": ("url", "label", "mtime", "bind"), "progress": ("progress", "label", "tone", "bind"),
+                   "divider": (), "chart": ("chart", "label", "bind"), "table": ("table", "label", "bind"),
+                   "field": ("id", "input", "label", "value", "lines", "options", "min", "max", "step", "placeholder",
+                             "on", "bind"),
+                   "button": ("label", "action", "id", "target", "symbol", "style", "confirm", "on", "bind")}
+# What each element kind's bind may set. An image's url and an open
+# button's target never follow state, so nothing typed can leave in a link.
+_BIND_TARGETS = {"text": ("text", "tone"), "metric": ("value", "label", "change", "tone"), "badge": ("text", "tone"),
+                 "icon": ("tone",), "image": ("label",), "progress": ("progress", "label", "tone"),
+                 "field": ("value",), "button": ("label", "target"), "chart": ("labels", "values", "label"),
+                 "table": ("rows", "label")}
 _ELEMENT_NEEDS = {"text": ("text",), "metric": ("value",), "badge": ("text",), "icon": ("symbol",), "image": ("url",),
-                  "progress": ("progress",), "divider": (), "field": ("id", "input"), "button": ("label", "action")}
+                  "progress": ("progress",), "divider": (), "field": ("id", "input"), "button": ("label", "action"),
+                  "chart": ("chart",), "table": ("table",)}
 # Which field fits which input.
-_FIELD_EXTRAS = {"lines": "text", "placeholder": "text", "options": "choice", "min": "number", "max": "number"}
+_FIELD_EXTRAS = {"lines": ("text",), "placeholder": ("text",), "options": ("choice", "segmented"),
+                 "min": ("number", "slider", "stepper"), "max": ("number", "slider", "stepper"),
+                 "step": ("slider", "stepper")}
+# Inputs only a Conduit that runs card code draws, and what an older one draws instead.
+CODE_INPUTS = {"slider": "number", "stepper": "number", "segmented": "choice"}
+MAX_STATE = 24
+MAX_CHART_SERIES = 4
+# A heatmap's rows are its series (cards/card-schema.json).
+MAX_HEATMAP_ROWS = 12
+MAX_SECTIONS_FLAT = 8
+MAX_DEPTH = 3
+_JS_NAME = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+# Words a state value or handler can't be called: JavaScript's reserved
+# words, and the names the card runtime gives the code.
+_JS_RESERVED = frozenset((
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+    "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "async",
+    "arguments", "eval", "undefined", "NaN", "Infinity", "globalThis", "self", "state", "derive", "value",
+    "__proto__"))
+_STATE_VALUES = ("number", "text", "on", "numbers", "texts")
 MAX_FIELDS = 6
 # What a field may never ask for: the user's secrets go through their own
 # apps, never a card in a chat the model reads.
@@ -553,6 +759,12 @@ class _Controls:
         self.fields: set[str] = set()
         self.taps: set[str] = set()
         self.primary = False
+        # Whether a bind, an on or a run button is there, for the code check.
+        self.code = False
+        # Whether the card has code a run button can call, and the names of
+        # its state values a field's value can bind to.
+        self.has_code = False
+        self.states: set[str] = set()
 
 
 def _a(word: str) -> str:
@@ -585,19 +797,106 @@ def _real_date(value: str) -> bool:
 
 def _composed_rules(sections: list[dict[str, Any]], controls: _Controls, path: str,
                     notes: list[str] | None) -> list[dict[str, Any]]:
-    kept = []
+    depths: dict[str, int] = {}
+    layouts: dict[str, str] = {}
+    placed = []
     for index, section in enumerate(sections):
+        where = f"{path}[{index}]"
+        if "columns" in section and section.get("layout") != "grid":
+            del section["columns"]
+            _note(notes, f"{where}.columns: goes with a grid section, left out")
+        parent = section.get("in")
+        depth = 1
+        if parent is not None:
+            if parent not in depths:
+                del section["in"]
+                _note(notes, f"{where}.in: no earlier section has that id, put at the top")
+            elif depths[parent] >= MAX_DEPTH:
+                del section["in"]
+                _note(notes, f"{where}.in: sections nest {MAX_DEPTH} deep at most, put at the top")
+            else:
+                depth = depths[parent] + 1
+        if "label" in section and layouts.get(section.get("in", "")) != "tabs":
+            del section["label"]
+            _note(notes, f"{where}.label: goes on a section inside a tabs section, left out")
+        if "id" in section:
+            if section["id"] in depths:
+                del section["id"]
+                _note(notes, f"{where}.id: another section has it, left out")
+            else:
+                depths[section["id"]] = depth
+                layouts[section["id"]] = section.get("layout", "column")
         items = []
         for number, element in enumerate(section["items"]):
-            element = _element_rules(element, controls, f"{path}[{index}].items[{number}]", notes)
+            element = _element_rules(element, controls, f"{where}.items[{number}]", notes)
             if element is not None:
                 items.append(element)
-        if items:
-            section["items"] = items
+        section["items"] = items
+        placed.append((where, section))
+    return pruned_sections([section for _, section in placed], [where for where, _ in placed], notes)
+
+
+def pruned_sections(sections: list[dict[str, Any]], places: list[str] | None = None,
+                    notes: list[str] | None = None) -> list[dict[str, Any]]:
+    """The sections without those that have nothing of their own and nothing
+    inside them, from the last up, so emptied children empty their parents too."""
+    holding: set[str] = set()
+    kept = []
+    for index in range(len(sections) - 1, -1, -1):
+        section = sections[index]
+        if section["items"] or section.get("id") in holding:
+            if "in" in section:
+                holding.add(section["in"])
             kept.append(section)
-        else:
-            _note(notes, f"{path}[{index}]: no element is left, left out")
+        elif places is not None:
+            _note(notes, f"{places[index]}: no element is left, left out")
+    kept.reverse()
     return kept
+
+
+def _js_name(name: Any) -> bool:
+    return isinstance(name, str) and bool(_JS_NAME.match(name)) and name not in _JS_RESERVED
+
+
+def _state_rules(state: list[dict[str, Any]], path: str, notes: list[str] | None) -> list[dict[str, Any]]:
+    """Each state value keeps its name and exactly one value."""
+    kept = []
+    names: set[str] = set()
+    for index, entry in enumerate(state):
+        where = f"{path}[{index}]"
+        values = [key for key in _STATE_VALUES if key in entry]
+        if not _js_name(entry["name"]):
+            _note(notes, f"{where}.name: not a JavaScript name the code can use, dropped")
+            continue
+        if entry["name"] in names:
+            _note(notes, f"{where}.name: another state value has it, dropped")
+            continue
+        if len(values) != 1:
+            _note(notes, f"{where}: needs exactly one of number, text, on, numbers or texts, dropped")
+            continue
+        names.add(entry["name"])
+        kept.append({"name": entry["name"], values[0]: entry[values[0]]})
+    return kept
+
+
+def _bind_rules(element: dict[str, Any], targets: tuple[str, ...], controls: _Controls, path: str,
+                notes: list[str] | None) -> None:
+    """Keeps the binds that set a value this element has, once each."""
+    binds = []
+    for index, bind in enumerate(element.get("bind", [])):
+        if bind["to"] not in targets:
+            _note(notes, f"{path}.bind[{index}].to: {bind['to']} doesn't follow state here, left out")
+        elif any(kept["to"] == bind["to"] for kept in binds):
+            _note(notes, f"{path}.bind[{index}].to: {bind['to']} is bound already, left out")
+        elif element.get("kind") == "field" and bind["to"] == "value" and bind["expr"] not in controls.states:
+            _note(notes, f"{path}.bind[{index}].expr: a field's value names one of the card's state values, left out")
+        else:
+            binds.append(bind)
+    if binds:
+        element["bind"] = binds
+        controls.code = True
+    else:
+        element.pop("bind", None)
 
 
 def _element_rules(element: dict[str, Any], controls: _Controls, path: str,
@@ -612,13 +911,38 @@ def _element_rules(element: dict[str, Any], controls: _Controls, path: str,
         if key not in element:
             _note(notes, f"{path}.{key}: {_a(kind)} needs it, dropped")
             return None
-    if kind == "image" and not _is_https(element["url"]):
-        _note(notes, f"{path}.url: not https, dropped")
-        return None
+    if kind == "image":
+        if not (_is_https(element["url"]) or is_local_media(element["url"])):
+            _note(notes, f"{path}.url: not https or a local image path, dropped")
+            return None
+        if not is_local_media(element["url"]) and element.pop("mtime", None) is not None:
+            _note(notes, f"{path}.mtime: goes with a local image, left out")
     if kind == "field":
-        return _field_rules(element, controls, path, notes)
+        element = _field_rules(element, controls, path, notes)
+        if element is not None:
+            if "on" in element:
+                if _js_name(element["on"]):
+                    controls.code = True
+                else:
+                    del element["on"]
+                    _note(notes, f"{path}.on: not the name of a function in the card's code, left out")
+            _bind_rules(element, _BIND_TARGETS["field"], controls, path, notes)
+        return element
     if kind == "button":
         return element if _button_rules(element, controls, path, notes) else None
+    if kind == "chart":
+        chart = _chart_rules(element["chart"], f"{path}.chart", notes)
+        if chart is None:
+            _note(notes, f"{path}.chart: {_NO_SERIES}, dropped")
+            return None
+        element["chart"] = chart
+    if kind == "table" and not _table_rules(element["table"], f"{path}.table", notes):
+        # A filter can match nothing: a table whose rows follow the state keeps its place with none.
+        if not any(bind["to"] == "rows" for bind in element.get("bind", [])):
+            _note(notes, f"{path}.table: no row has one cell per column, dropped")
+            return None
+    if "bind" in element:
+        _bind_rules(element, _BIND_TARGETS[kind], controls, path, notes)
     return element
 
 
@@ -635,13 +959,16 @@ def _field_rules(field: dict[str, Any], controls: _Controls, path: str,
         return None
     kind = field["input"]
     for key, fits in _FIELD_EXTRAS.items():
-        if key in field and fits != kind:
+        if key in field and kind not in fits:
             del field[key]
-            _note(notes, f"{path}.{key}: goes with a {fits} field, left out")
-    if kind == "choice" and "options" not in field:
-        _note(notes, f"{path}.options: a choice field needs them, dropped")
+            _note(notes, f"{path}.{key}: goes with {_a(' or '.join(fits))} field, left out")
+    if kind in ("choice", "segmented") and "options" not in field:
+        _note(notes, f"{path}.options: {_a(kind)} field needs them, dropped")
         return None
-    if kind == "choice":
+    if field.get("step") == 0:
+        del field["step"]
+        _note(notes, f"{path}.step: must be above 0, left out")
+    if kind in ("choice", "segmented"):
         # One of each: the phone's picker names its rows by their text.
         options: list[str] = []
         for option in field["options"]:
@@ -650,7 +977,7 @@ def _field_rules(field: dict[str, Any], controls: _Controls, path: str,
                 continue
             options.append(option)
         if len(options) < 2:
-            _note(notes, f"{path}.options: a choice field needs two different ones, dropped")
+            _note(notes, f"{path}.options: {_a(kind)} field needs two different ones, dropped")
             return None
         field["options"] = options
     if "min" in field and "max" in field and field["min"] > field["max"]:
@@ -670,13 +997,13 @@ def _field_rules(field: dict[str, Any], controls: _Controls, path: str,
 def _field_value(field: dict[str, Any]) -> str | None:
     value = field["value"]
     kind = field["input"]
-    if kind == "choice":
+    if kind in ("choice", "segmented"):
         return next((option for option in field["options"] if option.lower() == value.lower()), None)
     if kind == "toggle":
         return value.lower() if value.lower() in ("on", "off") else None
     if kind == "date":
         return value if _real_date(value) else None
-    if kind == "number":
+    if kind in ("number", "slider", "stepper"):
         if not _NUMBER.match(value):
             return None
         number = float(value)
@@ -688,7 +1015,22 @@ def _field_value(field: dict[str, Any]) -> str | None:
 def _button_rules(button: dict[str, Any], controls: _Controls, path: str, notes: list[str] | None) -> bool:
     """Whether a button stays; it's tidied in place."""
     action = button["action"]
-    if action == "tap":
+    if action != "run" and button.pop("on", None) is not None:
+        _note(notes, f"{path}.on: only a run button has one, left out")
+    if action == "run":
+        if not _js_name(button.get("on")):
+            _note(notes, f"{path}.on: a run button needs the name of a function in the card's code, dropped")
+            return False
+        if not controls.has_code:
+            # Before the primary is counted, so a run button that goes
+            # never makes a later one plain.
+            _note(notes, f"{path}: a run button needs code on the card, dropped")
+            return False
+        for key in ("target", "id", "confirm"):
+            if button.pop(key, None) is not None:
+                _note(notes, f"{path}.{key}: a run button has none, left out")
+        controls.code = True
+    elif action == "tap":
         if "id" not in button:
             _note(notes, f"{path}.id: a tap button needs it, dropped")
             return False
@@ -715,6 +1057,8 @@ def _button_rules(button: dict[str, Any], controls: _Controls, path: str, notes:
         if action == "send" and not plain_message(target):
             _note(notes, f"{path}.target: \"{target}\" isn't a plain message, dropped")
             return False
+    if "bind" in button:
+        _bind_rules(button, ("label", "target") if action in ("send", "copy") else ("label",), controls, path, notes)
     if button.get("style") == "primary":
         if controls.primary:
             button["style"] = "plain"
@@ -746,12 +1090,211 @@ def without_actions(card: dict[str, Any], keep: tuple[str, ...] = ()) -> dict[st
         else:
             del card["actions"]
     if "sections" in card:
+        sections = pruned_sections([{**section, "items": [
+            element for element in section["items"] if element["kind"] != "field"
+            and (element["kind"] != "button" or element["action"] in keep)]} for section in card["sections"]])
+        if not sections:
+            return None
+        card["sections"] = sections
+    return card
+
+
+def has_code(card: dict[str, Any]) -> bool:
+    """Whether a card holds what only a Conduit running card code draws:
+    state, code, a bind, an on, a run button, a slider, stepper or
+    segmented field, nested sections, or more sections than an older one
+    draws."""
+    if "state" in card or "code" in card:
+        return True
+    buttons = list(card.get("actions", []))
+    sections = card.get("sections", [])
+    if len(sections) > MAX_SECTIONS_FLAT:
+        return True
+    for section in sections:
+        if any(key in section for key in ("in", "id", "columns", "label")) or \
+                section.get("layout") in ("grid", "tabs") or not section["items"]:
+            return True
+        for element in section["items"]:
+            if "bind" in element or "on" in element or element.get("input") in CODE_INPUTS:
+                return True
+            if element["kind"] == "button":
+                buttons.append(element)
+    return any("bind" in button or button["action"] == "run" for button in buttons)
+
+
+def _without_handlers(card: dict[str, Any], notes: list[str] | None = None, path: str = "card") -> dict[str, Any]:
+    """The card with no on and no run button: what's left when no code runs."""
+    def button_kept(button: dict[str, Any]) -> bool:
+        return button["action"] != "run"
+
+    card = dict(card)
+    dropped = False
+    if "actions" in card:
+        actions = [button for button in card["actions"] if button_kept(button)]
+        dropped |= len(actions) != len(card["actions"])
+        if actions:
+            card["actions"] = actions
+        else:
+            del card["actions"]
+    if "sections" in card:
         sections = []
         for section in card["sections"]:
-            items = [element for element in section["items"] if element["kind"] != "field"
-                     and (element["kind"] != "button" or element["action"] in keep)]
-            if items:
+            items = []
+            for element in section["items"]:
+                if element["kind"] == "button" and not button_kept(element):
+                    dropped = True
+                    continue
+                if "on" in element:
+                    dropped = True
+                    element = {key: value for key, value in element.items() if key != "on"}
+                items.append(element)
+            sections.append({**section, "items": items})
+        card["sections"] = pruned_sections(sections)
+    if dropped:
+        _note(notes, f"{path}: on and run buttons need code on the card, left out")
+    return card
+
+
+def _without_binds(card: dict[str, Any], notes: list[str] | None = None, path: str = "card") -> dict[str, Any]:
+    """The card with no bind: what's left when there's no state or code to follow."""
+    def unbound(element: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in element.items() if key != "bind"}
+
+    dropped = any("bind" in element for section in card.get("sections", []) for element in section["items"]) or \
+        any("bind" in button for button in card.get("actions", []))
+    if not dropped:
+        return card
+    card = dict(card)
+    if "actions" in card:
+        card["actions"] = [unbound(button) for button in card["actions"]]
+    if "sections" in card:
+        # A table with no rows stood only for the ones its bind would bring.
+        card["sections"] = pruned_sections([
+            {**section, "items": [unbound(element) for element in section["items"]
+                                  if element["kind"] != "table" or element["table"]["rows"]]}
+            for section in card["sections"]])
+    _note(notes, f"{path}: bind needs state or code on the card, left out")
+    return card
+
+
+def without_code(card: dict[str, Any], keep_layout: bool = False) -> dict[str, Any] | None:
+    """The card as a Conduit that doesn't run card code draws it: no state,
+    code, bind, on or run buttons, sliders and steppers as number fields and
+    segmented as a choice, every section at the top as a row or a column,
+    the first eight kept (with ``keep_layout``, the sections stay as they
+    are). What's written in each element is its starting value, so the card
+    still reads right. A composed card with nothing left is None."""
+    card = {key: value for key, value in card.items() if key not in ("state", "code")}
+
+    def plain(element: dict[str, Any]) -> dict[str, Any] | None:
+        # A table with no rows stood only for the ones its bind would bring.
+        if element.get("action") == "run" or (element.get("kind") == "table" and not element["table"]["rows"]):
+            return None
+        element = {key: value for key, value in element.items() if key not in ("bind", "on")}
+        if element.get("input") in CODE_INPUTS:
+            element["input"] = CODE_INPUTS[element["input"]]
+            element.pop("step", None)
+        return element
+
+    if "actions" in card:
+        actions = [kept for kept in (plain(button) for button in card["actions"]) if kept is not None]
+        if actions:
+            card["actions"] = actions
+        else:
+            del card["actions"]
+    if "sections" in card:
+        sections = []
+        for section in card["sections"]:
+            items = [kept for kept in (plain(element) for element in section["items"]) if kept is not None]
+            if keep_layout:
                 sections.append({**section, "items": items})
+                continue
+            if not items:
+                continue
+            flat = {key: value for key, value in section.items() if key in ("layout", "more")}
+            if flat.get("layout") == "grid":
+                flat["layout"] = "row"
+            elif flat.get("layout") == "tabs":
+                flat["layout"] = "column"
+            sections.append({**flat, "items": items})
+        if not keep_layout:
+            sections = sections[:MAX_SECTIONS_FLAT]
+        if not sections:
+            return None
+        card["sections"] = sections
+    return card
+
+
+def _old_chart(chart: dict[str, Any]) -> bool:
+    return chart["kind"] in ("line", "bar", "area", "pie") and len(chart["labels"]) <= _OLD_LABELS
+
+
+def has_charts(card: dict[str, Any]) -> bool:
+    """Whether the card needs a Conduit that says CHARTS_FEATURE."""
+    if "chart" in card and not _old_chart(card["chart"]):
+        return True
+    return any(element["kind"] in ("chart", "table") for section in card.get("sections", []) for element in section["items"])
+
+
+def without_charts(card: dict[str, Any]) -> dict[str, Any]:
+    """The card as a Conduit from before card-charts draws it: a chart of a
+    newer kind as bars, its labels thinned to what one held, and a chart or a
+    table inside a composed card as its words, in the same place."""
+    card = dict(card)
+    if "chart" in card and not _old_chart(card["chart"]):
+        chart = card["chart"]
+        count = len(chart["labels"])
+        keep = range(count) if count <= _OLD_LABELS else \
+            sorted({round(index * (count - 1) / (_OLD_LABELS - 1)) for index in range(_OLD_LABELS)})
+        card["chart"] = {**chart, "kind": _OLD_CHARTS.get(chart["kind"], "bar"),
+                         "labels": [chart["labels"][index] for index in keep],
+                         "series": [{**line, "values": [line["values"][index] for index in keep]}
+                                    for line in chart["series"][:MAX_CHART_SERIES]]}
+    if "sections" in card:
+        card["sections"] = [{**section, "items": [_data_words(element) if element["kind"] in ("chart", "table") else element
+                                                  for element in section["items"]]} for section in card["sections"]]
+    return card
+
+
+def _data_words(element: dict[str, Any]) -> dict[str, Any]:
+    """A chart or a table as a text element."""
+    if element["kind"] == "table":
+        rows = [", ".join(row) for row in [element["table"]["columns"], *element["table"]["rows"]]]
+    else:
+        chart = element["chart"]
+        unit = f" {chart['unit']}" if chart.get("unit") else ""
+        rows = [f"{label}: " + ", ".join(_number(line["values"][index]) for line in chart["series"]) + unit
+                for index, label in enumerate(chart["labels"])]
+    text = "; ".join(rows)
+    if element.get("label"):
+        text = f"{element['label']}: {text}"
+    return {"kind": "text", "text": text if len(text) <= 500 else text[:499].rstrip() + "\u2026"}
+
+
+def has_local_media(card: dict[str, Any]) -> bool:
+    """Whether a card holds any gateway-local MEDIA: image."""
+    if any(is_local_media(item["url"]) for item in card.get("media", [])):
+        return True
+    if any(is_local_media(frame["url"]) for frame in card.get("frames", [])):
+        return True
+    return any(element["kind"] == "image" and is_local_media(element["url"])
+               for section in card.get("sections", []) for element in section["items"])
+
+
+def without_local_media(card: dict[str, Any]) -> dict[str, Any] | None:
+    """The card with gateway-local MEDIA: images removed; None if nothing is left."""
+    card = dict(card)
+    card.pop("frames", None)
+    if "media" in card:
+        kept = [item for item in card["media"] if not is_local_media(item["url"])]
+        if not kept:
+            return None
+        card["media"] = kept
+    if "sections" in card:
+        sections = pruned_sections([{**section, "items": [
+            element for element in section["items"]
+            if not (element["kind"] == "image" and is_local_media(element["url"]))]}
+            for section in card["sections"]])
         if not sections:
             return None
         card["sections"] = sections
@@ -880,6 +1423,39 @@ def _is_https(url: str) -> bool:
     return url[:8].lower() == "https://"
 
 
+def normalize_local_media(text: str, limit: int | None = None) -> str | None:
+    """A gateway-local image reference (``MEDIA:/path/shot.png``, POSIX
+    absolute/``~/`` path, Windows ``~\\`` home-relative path, or Windows
+    drive-letter path with an allowed image extension) normalized to
+    ``MEDIA:<posix-path>``, or None when it isn't one."""
+    raw_path = text[6:].lstrip() if text[:6].lower() == "media:" else text
+    if _WINDOWS_DRIVE_PATH.match(raw_path) or raw_path.startswith("~\\"):
+        raw_path = raw_path.replace("\\", "/")
+    elif not (raw_path.startswith("/") or raw_path.startswith("~/")):
+        return None
+    if _LOCAL_MEDIA_BANNED.search(raw_path):
+        return None
+    segments = raw_path.split("/")
+    if ".." in segments:
+        return None
+    basename = segments[-1]
+    dot = basename.rfind(".")
+    if dot <= 0 or basename[dot:].lower() not in MEDIA_IMAGE_EXTENSIONS:
+        return None
+    normalized = f"MEDIA:{raw_path}"
+    if limit is not None and len(normalized) > limit:
+        return None
+    return normalized
+
+
+def is_local_media(url: str) -> bool:
+    return url.startswith("MEDIA:") and normalize_local_media(url) == url
+
+
+def local_media_path(url: str) -> str:
+    return url[6:] if url.startswith("MEDIA:") else ""
+
+
 def _phone_ok(phone: str) -> bool:
     return bool(_PHONE.match(phone)) and 3 <= sum(char.isdigit() for char in phone) <= 20
 
@@ -909,19 +1485,57 @@ def _place_rules(card: dict[str, Any], raw: dict[str, Any], path: str = "cards[0
     return card
 
 
+def _table_rules(table: dict[str, Any], path: str, notes: list[str] | None) -> bool:
+    """Keeps the rows with one cell per column; False when none has."""
+    width = len(table["columns"])
+    rows = []
+    for row in table["rows"]:
+        if len(row) == width:
+            rows.append(row)
+        else:
+            # Rows the schema left out are gone by now, so the row is
+            # named by its first cell rather than a place that moved.
+            _note(notes, f"{path}.rows: the row starting \"{row[0] if row else ''}\" has {len(row)} cells "
+                         f"for {width} columns, left out")
+    table["rows"] = rows
+    return bool(rows)
+
+
+# Which kinds draw one series, never negative (but a waterfall's changes), and which need two.
+_ONE_SERIES = ("pie", "donut", "waterfall", "histogram")
+_TWO_SERIES = {"scatter": MAX_CHART_SERIES, "range": 2}
+
+
+def max_series(kind: str) -> int:
+    """How many series a chart of this kind draws."""
+    if kind in _ONE_SERIES:
+        return 1
+    return MAX_HEATMAP_ROWS if kind == "heatmap" else _TWO_SERIES.get(kind, MAX_CHART_SERIES)
+
+
+_NO_SERIES = ("no series has one value per label (a pie, donut or histogram needs one, never negative; "
+              "scatter and range need two)")
+
+
 def _chart_rules(chart: dict[str, Any], path: str = "cards[0].chart",
                  notes: list[str] | None = None) -> dict[str, Any] | None:
     count = len(chart["labels"])
     series = [line for line in chart["series"] if len(line["values"]) == count]
-    if chart["kind"] == "pie":
+    kind = chart["kind"]
+    if kind in _ONE_SERIES:
         series = series[:1]
-        if series and any(value < 0 for value in series[0]["values"]):
+        if series and kind != "waterfall" and any(value < 0 for value in series[0]["values"]):
+            series = []
+    elif kind != "heatmap":
+        series = series[:_TWO_SERIES.get(kind, MAX_CHART_SERIES)]
+        if kind in _TWO_SERIES and len(series) < 2:
             series = []
     if not series:
         return None
     if len(series) < len(chart["series"]):
         dropped = len(chart["series"]) - len(series)
-        _note(notes, f"{path}.series: {dropped} without one value per label (a pie shows one) left out")
+        _note(notes, f"{path}.series: {dropped} left out: each needs one value per label, and a "
+                     f"{kind} shows at most {len(series)}")
     chart["series"] = series
     return chart
 
@@ -1477,9 +2091,24 @@ def _number(value: float) -> str:
     return "0" if text in ("-0", "") else text
 
 
+def _media_tag(path: str) -> str:
+    return f"MEDIA:`{path}`" if any(ch in path for ch in " \t()[]") else f"MEDIA:{path}"
+
+
 def _media_markdown(card: dict[str, Any]) -> list[str]:
     rows = []
     for item in card["media"]:
+        if is_local_media(item["url"]):
+            tag = _media_tag(local_media_path(item["url"]))
+            meta = []
+            if item.get("title"):
+                meta.append(f"**{_escape(item['title'])}**")
+            if item.get("by"):
+                meta.append(_escape(item["by"]))
+            if item.get("caption"):
+                meta.append(_escape(item["caption"]))
+            rows.append(f"{' · '.join(meta)}\n{tag}" if meta else tag)
+            continue
         name = _escape(item.get("title") or _MEDIA_KINDS[item["kind"]])
         row = f"- [{name}]({item['url']})"
         if item.get("by"):
@@ -1696,11 +2325,21 @@ def _diff_markdown(card: dict[str, Any]) -> list[str]:
 def _composed_markdown(card: dict[str, Any]) -> list[str]:
     parts = []
     for section in card["sections"]:
-        rows = [row for row in (_element_markdown(element) for element in section["items"]
-                                if element["kind"] != "button") if row]
+        rows = [f"**{_escape(section['label'])}**"] if section.get("label") else []
+        join = "  \n" if section.get("layout") not in ("row", "grid") else " · "
+        for element in section["items"]:
+            row = _element_markdown(element) if element["kind"] != "button" else ""
+            if element["kind"] in ("chart", "table"):
+                # A Markdown table stands on its own.
+                parts.extend([join.join(rows), row] if rows else [row])
+                rows = []
+            elif row:
+                rows.append(row)
         if rows:
-            parts.append(("  \n" if section.get("layout") != "row" else " · ").join(rows))
-    buttons = [element for section in card["sections"] for element in section["items"] if element["kind"] == "button"]
+            parts.append(join.join(rows))
+    # A run button works only on the device: nothing to say in its place.
+    buttons = [element for section in card["sections"] for element in section["items"]
+               if element["kind"] == "button" and element["action"] != "run"]
     return parts + _actions_markdown(buttons)
 
 
@@ -1717,6 +2356,9 @@ def _element_markdown(element: dict[str, Any]) -> str:
             fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", element["text"])), default=0))
             return f"{fence} {element['text']} {fence}"
         return text
+    if kind in ("chart", "table"):
+        rows = (_chart_markdown if kind == "chart" else _table_markdown)(element)
+        return (f"**{_escape(element['label'])}**\n\n" if element.get("label") else "") + rows[0]
     if kind == "metric":
         row = f"**{_escape(element['value'])}**"
         if element.get("label"):
@@ -1727,6 +2369,9 @@ def _element_markdown(element: dict[str, Any]) -> str:
     if kind == "badge":
         return f"[{_escape(element['text'])}]"
     if kind == "image":
+        if is_local_media(element["url"]):
+            tag = _media_tag(local_media_path(element["url"]))
+            return f"{_escape(element['label'])}: {tag}" if element.get("label") else tag
         return f"![{_escape(element.get('label', ''))}]({element['url']})"
     if kind == "progress":
         share = f"{round(element['progress'] * 100)}%"
@@ -1736,7 +2381,7 @@ def _element_markdown(element: dict[str, Any]) -> str:
     if kind == "field":
         name = _escape(element.get("label") or element["id"])
         value = element.get("value")
-        if element["input"] == "choice":
+        if element["input"] in ("choice", "segmented"):
             options = " / ".join(_escape(option) for option in element["options"])
             return f"**{name}:** {_escape(value)} ({options})" if value else f"**{name}:** {options}"
         return f"**{name}:** {_escape(value)}" if value else f"**{name}:**"
@@ -1760,7 +2405,7 @@ def _actions_markdown(buttons: list[dict[str, Any]]) -> list[str]:
             rows.append(f"{label}: {_escape(button['target'])}")
         elif action == "send":
             replies.append(_escape(button["target"]))
-        else:
+        elif action == "tap":
             replies.append(label)
     if replies:
         rows.append("Reply " + " or ".join(f"_{reply}_" for reply in replies))

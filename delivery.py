@@ -47,14 +47,24 @@ MUTED_KINDS = frozenset({events.REPLY, events.PROGRESS, events.ENDED, events.FAI
 
 
 def deliver(event: dict[str, Any], *, store: Store | None = None, sender: fcm.Sender | None = None,
-            only_device: str | None = None, pause: Callable[[float], None] = time.sleep) -> dict[str, Any]:
-    """Sends [event] to every paired device that wants it, now. Returns counts and the last error's words."""
+            only_device: str | None = None, pause: Callable[[float], None] = time.sleep,
+            skip_device: str | None = None) -> dict[str, Any]:
+    """Sends [event] to every paired device that wants it, now. Returns counts and the last error's words.
+    [skip_device]: the device the event came from (a notification it cleared itself), which is not woken."""
     store = store or Store()
     sender = sender or _sender
     result: dict[str, Any] = {"sent": 0, "gone": 0, "failed": 0, "skipped": 0, "error": ""}
+    if event.get("type") == events.RESOLVED and str(event.get("id") or "").startswith("resolved:"):
+        # a wait Hermes says ended: the PC takes its notification off too (notifications_clear.py, GET /notifications/clears)
+        from . import notifications_clear
+
+        notifications_clear.note_resolved({"id": event.get("request_id"), "profile": event.get("profile"),
+                                           "session_id": event.get("session_id")}, folder=store.folder)
     devices = store.devices()
     if only_device is not None:
         devices = {k: v for k, v in devices.items() if k == only_device}
+    if skip_device is not None:
+        devices = {k: v for k, v in devices.items() if k != skip_device}
     if not devices:
         return result
     # a muted chat: no reply, progress or failure on the phone (what waits for the user still goes)

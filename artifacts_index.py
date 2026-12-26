@@ -36,6 +36,7 @@ import json
 import os
 import re
 import sqlite3
+import stat as _stat
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional
 from urllib.parse import urlparse
@@ -59,9 +60,12 @@ MAX_SCAN_CHARS = 200_000
 MAX_ITEMS_PER_ROW = MAX_LIMIT
 
 KINDS = ("image", "video", "audio", "page", "document", "file", "link")
-# The chips Conduit shows, as filters on kind.
+# The chips Conduit shows, as filters on kind. `images` and `files` keep the groups older apps ask for; `videos` and
+# `audios` narrow them to one kind (hermes-conduit-notifier 0.241.3).
 GROUPS = {
     "images": ("image", "video"),
+    "videos": ("video",),
+    "audios": ("audio",),
     "pages": ("page",),
     "files": ("audio", "document", "file"),
     "links": ("link",),
@@ -327,6 +331,13 @@ def row_items(role: str, content: Any, tool_calls: Any, tool_name: Any) -> list:
 
 def _describe(source: str, kind: str, target: str, label: str, row: sqlite3.Row, title: str,
               stat: Callable[[str], Optional[int]]) -> Optional[dict]:
+    try:
+        # A tool's JSON can spell a name that wasn't UTF-8 (a lone \udcXX): no answer can carry it, so the row is left
+        # out rather than the whole page failing (hermes-conduit-notifier e07aeaf).
+        target.encode("utf-8")
+        label.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     item: dict = {
         "kind": kind,
         "source": source,
@@ -371,7 +382,8 @@ def _file_size(path: str) -> Optional[int]:
         info = os.stat(os.path.expanduser(path))
     except (OSError, ValueError):
         return None
-    return info.st_size if not os.path.isdir(os.path.expanduser(path)) else None
+    # A regular file only: a folder, a device or a pipe has no size worth showing (hermes-conduit-notifier 84114be).
+    return info.st_size if _stat.S_ISREG(info.st_mode) else None
 
 
 def _matches(item: dict, kinds: Optional[tuple], query: str) -> bool:

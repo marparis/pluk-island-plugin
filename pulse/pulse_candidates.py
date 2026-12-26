@@ -170,7 +170,7 @@ A failed tool call is worth an entry only when its error says something went wro
 
 Some things stay out as "minor", however true: what only says back what the user asked for or decided (a task they just started, a choice they made), a remembered fact or intention with nothing to do about it now, a watch whose condition hasn't happened ("revisit if a CVE lands"), and Hermes saying what it's about to do next while it works ("I'll start by …").
 
-""" + ledger.UNSET_RULE + """
+""" + ledger.UNSET_RULE + " " + ledger.WAITS_RULE + """
 
 A scheduled job marked failing covers nothing: weigh what rests on it as if there were no job, and say in its "why" that the job is failing.
 
@@ -305,7 +305,9 @@ def ask(llm: Llm, gathered: report.Gathered, *, nudge: str, note: str = "",
     reply, tokens = llm(instructions + report.note_block(note),
                         TEXT.format(since=gathered.since, fence=fence, context=gathered.text), schema=SCHEMA)
     if not isinstance(reply, dict) or not any(isinstance(reply.get(key), list) for key in ("remembered", "found")):
-        raise BadReply(f"no candidate list in the reply ({type(reply).__name__})")
+        err = BadReply(f"no candidate list in the reply ({type(reply).__name__})")
+        err.tokens = int(tokens or 0)  # spent all the same: counted against the day's budget
+        raise err
     return parse(reply, gathered, drawn=drawn), tokens
 
 

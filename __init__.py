@@ -225,6 +225,14 @@ def register(ctx: Any) -> None:
             pulse_asks.register(ctx, is_child=lambda session_id: hooks._is_child(str(session_id or "")))
         except Exception:  # noqa: BLE001 - the notifications do not depend on it
             logger.warning("pluk_notify: the Add to Pulse tool was not registered", exc_info=True)
+    # "Let Hermes change PLUK's settings" (pluk_settings.py): hidden until the user picks Ask or Small changes
+    try:
+        from . import pluk_settings
+
+        settings_hooks = _hooks
+        pluk_settings.register(ctx, is_child=lambda session_id: settings_hooks._is_child(str(session_id or "")))
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the settings tool was not registered", exc_info=True)
     # Question forms (question_forms.py): an agent asks, the user answers later from the phone
     try:
         from . import question_forms

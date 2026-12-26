@@ -527,12 +527,9 @@ async def serve(ws: Any, *, check: Callable[[Any], Any] = grok_live.authorized,
 
 
 async def _connect(url: str, headers: Dict[str, str]) -> Any:
-    try:
-        from websockets.asyncio.client import connect
-        kwargs: Dict[str, Any] = {"additional_headers": headers}
-    except ImportError:  # websockets < 13
-        from websockets import connect  # type: ignore[no-redef]
-        kwargs = {"extra_headers": headers}
+    # The headers hold the speech server's key: a redirect to another origin isn't followed (grok_live.same_origin_connect).
+    connect, headers_arg = grok_live.ws_client()
+    kwargs: Dict[str, Any] = {headers_arg: headers}
     return await connect(url, max_size=MAX_SERVER_FRAME_BYTES, open_timeout=CONNECT_TIMEOUT_S, **kwargs)
 
 
