@@ -1129,6 +1129,45 @@ APPROVE_COMMAND_CHARS = 300
 
 
 def deny_here(entry: Dict[str, Any], reason: str, choice: str = "deny") -> bool:
+    """Answers the approval [entry] names where this process can reach it: Hermes' own approval queue (a session the
+    Dashboard's TUI gateway runs), else the session's own prompts (Hermes 1.0 runs the chats on a session authority,
+    whose approvals are not in that queue: the phone's card answered "elsewhere" for a turn begun in the Cockpit,
+    2026-12-27)."""
+    return _queue_answer(entry, reason, choice) or _session_answer(entry, choice)
+
+
+def _session_answer(entry: Dict[str, Any], choice: str) -> bool:
+    """Through the session itself (`approval.pending` / `approval.respond`, or the authority's prompts), the way the
+    Work panel's Approve does (pulse/work_broker.py). Only the approval with the same command, or the only one."""
+    import logging
+
+    log = logging.getLogger(__name__)
+    session_id = entry.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        broker = importlib.import_module(f"{_PACKAGE}.pulse.work_broker").Broker(_profile_home(str(entry.get("profile") or "default")))
+        pending = [p for p in broker.approvals(session_id, fresh=True) if isinstance(p, dict)]
+    except Exception as error:  # noqa: BLE001 - no session host here, or the session is not live in it
+        log.info("pluk_notify: an approval's session could not be read here (%s)", type(error).__name__)
+        return False
+    command = entry.get("command") or ""
+    same = [p for p in pending if str(p.get("command") or "")[:4000] == command]
+    if len(same) != 1 and len(pending) != 1:
+        log.info("pluk_notify: an approval answered from the app matched %d of %d waiting", len(same), len(pending))
+        return False  # cannot tell which one is meant: never guess on a decision
+    target = same[0] if len(same) == 1 else pending[0]
+    request_id = target.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        return False
+    try:
+        return bool(broker.answer_approval(session_id, request_id, "once" if choice == "once" else "deny"))
+    except Exception as error:  # noqa: BLE001
+        log.warning("pluk_notify: Hermes did not take an approval's answer (%s)", type(error).__name__)
+        return False
+
+
+def _queue_answer(entry: Dict[str, Any], reason: str, choice: str = "deny") -> bool:
     """Denies the approval [entry] names if it waits in THIS process (a session the Dashboard itself runs). One that
     waits in another process (a profile's own gateway serving Telegram) is not reachable from here: False, and the
     app then says to answer it where its conversation runs. Uses Hermes' own approval queue, the way its
