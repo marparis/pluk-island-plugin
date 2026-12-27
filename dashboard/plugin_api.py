@@ -1209,7 +1209,10 @@ async def post_answer(request: Request, response: Response) -> Dict[str, Any]:
         # Allowed only what the notification showed whole: the same command, short enough to be read there.
         shown = body.get("command")
         waiting = str(entry.get("command") or "")
-        if not isinstance(shown, str) or not waiting or shown != waiting or len(waiting) > APPROVE_COMMAND_CHARS:
+        # {"read_whole": true}: the app's own card showed it whole, however long, and asked for the screen lock (0.13.3).
+        # A command as long as what is kept (4000) may have been cut: it was not seen whole, so it is never allowed here.
+        limit = 3999 if body.get("read_whole") is True else APPROVE_COMMAND_CHARS
+        if not isinstance(shown, str) or not waiting or shown != waiting or len(waiting) > limit:
             return {"ok": True, "handled": False, "why": "in_app"}
     reason = lib.events.clean(body.get("reason"), 500)
     handled = await asyncio.to_thread(deny_here, entry, reason, choice)
