@@ -680,7 +680,8 @@ def unanswered(folder: Optional[Path] = None, opener: Optional[Opener] = None, n
     Counted here, without a model and without an agent: nothing of the messages is read by anyone, nothing of them is
     kept or sent. Only the conversations the user allowed, only when the user turned this on; never a robot's
     conversation (``automated``), never a group (whose last message waits for nobody in particular), never a message
-    the user let go, never one older than two weeks.
+    the user let go, never one older than two weeks. ``lost``: the Matrix server no longer knows the reading session
+    (the user links it again in PLUK), so nothing could be counted.
     """
     t = _read(folder)
     m = t.get("matrix")
@@ -697,6 +698,9 @@ def unanswered(folder: Optional[Path] = None, opener: Optional[Opener] = None, n
         status, answer = _call("GET", m["server"], f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/messages",
                                token=m["token"], opener=opener,
                                query={"dir": "b", "limit": "20", "filter": json.dumps({"types": ["m.room.message", "m.sticker"]})})
+        if status == 401:
+            # the reading session was closed on the Matrix server: said, so an empty list is not taken for "nobody waits"
+            return {"on": True, "wait_hours": hours, "items": [], "lost": True}
         if status != 200:
             continue
         events = [e for e in (answer.get("chunk") or []) if isinstance(e, dict) and e.get("content")]
