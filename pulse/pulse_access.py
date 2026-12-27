@@ -19,6 +19,7 @@ files; nothing runs in the background for it.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any, Optional
@@ -50,29 +51,57 @@ def calendar(now: float) -> Optional[dict[str, Any]]:
     return {"source": CALENDAR, "since": ok_at, "why": kept["last"], "what": ["calendar"]}
 
 
+def _ref(device_id: str) -> str:
+    """A handle for a quiet phone, so the app can name it without learning its pairing id."""
+    return hashlib.sha256(("pulse-lost:" + device_id).encode("utf-8")).hexdigest()[:20]
+
+
+def _quiet(now: float) -> list[tuple[str, dict[str, Any]]]:
+    """(pairing id, what is said of it) for each phone sharing its calendar that hasn't reached the server in STALE_S."""
+    from .. import phone_access
+    from ..store import Store
+
+    store = Store()
+    devices = store.devices()
+    stale = []
+    for device_id, rights in phone_access._grants(store).items():
+        if not any("calendar.read" in granted for granted in rights.values()):
+            continue
+        device = devices.get(device_id)
+        seen = _seen((device or {}).get("seen_at"))
+        if device is None or seen is None or now - seen < STALE_S:
+            continue
+        stale.append((device_id, {"source": PHONE, "device": str(device.get("name") or "")[:60], "since": seen,
+                                  "what": ["calendar"], "ref": _ref(device_id)}))
+    return stale
+
+
 def phone(now: float) -> Optional[dict[str, Any]]:
     """The phone that shares its calendar with an agent, when it hasn't reached the server in STALE_S:
-    {"source": PHONE, "device", "since", "what": ["calendar"]}; the one gone longest when two are; None otherwise."""
+    {"source": PHONE, "device", "since", "what": ["calendar"], "ref"}; the one gone longest when two are; None
+    otherwise. "ref" names it for [remove]."""
     try:
-        from .. import phone_access
-        from ..store import Store
-
-        store = Store()
-        devices = store.devices()
-        stale = []
-        for device_id, rights in phone_access._grants(store).items():
-            if not any("calendar.read" in granted for granted in rights.values()):
-                continue
-            device = devices.get(device_id)
-            seen = _seen((device or {}).get("seen_at"))
-            if device is None or seen is None or now - seen < STALE_S:
-                continue
-            stale.append({"source": PHONE, "device": str(device.get("name") or "")[:60], "since": seen,
-                          "what": ["calendar"]})
+        stale = [entry for _, entry in _quiet(now)]
     except Exception:  # noqa: BLE001 — nothing said when it can't tell
         logger.debug("pluk_notify: Pulse couldn't read the phones' last visit", exc_info=True)
         return None
     return min(stale, key=lambda entry: entry["since"], default=None)
+
+
+def remove(ref: Any, now: float) -> bool:
+    """The user removes a quiet phone (an app uninstalled, a phone given away): its pairing and the rights it gave
+    go. Only a phone that is quiet right now can be named, so a phone in use is never removed from here."""
+    from .. import phone_access
+    from ..store import Store
+
+    if not isinstance(ref, str) or not ref:
+        return False
+    for device_id, entry in _quiet(now):
+        if entry["ref"] == ref:
+            removed = Store().unpair(device_id)
+            phone_access.cancel_all(device_id)
+            return bool(removed)
+    return False
 
 
 def lost(pulse_store: Any, home: Optional[Path], now: float) -> list[dict[str, Any]]:

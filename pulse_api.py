@@ -20,6 +20,7 @@ phone's calendar) is refused, as Conduit refuses it on a host where no phone sha
     POST /pulse/dismiss         {"card": n, "dismissed": bool, "until"?: "half_hour"|"later_today"|"tomorrow"|"next_week"}
     POST /pulse/brief_line      {"card": n, "item": m, "mark": "done"|"rest"|null}: Done or Not now on a morning
                                 brief's line about remembered item m, null is Undo (after Conduit 0.253.0)
+    POST /pulse/lost/remove     {"ref"}: a quiet phone named in the feed's lost_access leaves (PLUK Island)
     POST /pulse/acted           {"card": n, "chat"?: {"profile", "id"}, "new_chat"?: bool}
     GET  /pulse/learned         what ratings taught it
     POST /pulse/learned/undo    {"id": n}
@@ -258,6 +259,15 @@ async def post_pulse_done(request: Request, response: Response) -> Dict[str, Any
     _no_store(response)
     body = await _body(request)
     return await _route(lambda control, store, home: {"changed": control.done(store, body.get("card"), body.get("done"))},
+                        reads_only=True)
+
+
+@router.post("/pulse/lost/remove")
+async def post_pulse_lost_remove(request: Request, response: Response) -> Dict[str, Any]:
+    """{"ref"}: the quiet phone the Pulse screen names (lost_access) leaves, with the rights it gave."""
+    _no_store(response)
+    body = await _body(request)
+    return await _route(lambda control, store, home: {"removed": _module("pulse_access").remove(body.get("ref"), time.time())},
                         reads_only=True)
 
 
