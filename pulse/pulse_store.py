@@ -2330,6 +2330,13 @@ class PulseStore:
             return conn.execute("UPDATE cards SET dismissed_at=NULL, rest_until=NULL "
                                 "WHERE id=? AND dismissed_at IS NOT NULL", (card_id,)).rowcount > 0
 
+    def put_away_older(self, kind: str, before_id: int, now: float) -> int:
+        """Puts away the cards of ``kind`` made before card ``before_id`` that
+        are still on the list (nothing learned, as a swipe); how many."""
+        with _lock, self._connect() as conn:
+            return conn.execute("UPDATE cards SET dismissed_at=?, rest_until=NULL, seen_at=COALESCE(seen_at, ?) "
+                                "WHERE kind=? AND id<? AND dismissed_at IS NULL", (now, now, kind, before_id)).rowcount
+
     def rested_cards(self, now: float) -> list[dict]:
         """Cards swiped away until a time that has come, the earliest first."""
         with self._connect() as conn:

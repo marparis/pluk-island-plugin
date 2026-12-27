@@ -360,10 +360,15 @@ def add_turn_card(pulse_store: store.PulseStore, *, kind: str, chat_id: str, cha
     news = (text or turn.reply).strip()  # its lines and lists kept, unlike a follow-up's one-line news
     if len(news) > TURN_NEWS_LIMIT:
         news = news[:TURN_NEWS_LIMIT - 1] + "…"
-    return pulse_store.add_card({
+    made = pulse_store.add_card({
         "kind": kind, "item_id": None, "level": level_name, "news": news, "why": why,
         "chat_id": turn.session_id or chat_id, "chat_title": _clip(chat_title, 120), "message_id": turn.reply_id,
         "brief": brief, "created_at": now, "looked": looked_json(looked), "look": picks.dumps(look)})
+    if kind == BRIEF:
+        # today's brief takes the place of the ones before it: an old brief stayed on the list until the user put it
+        # away by hand (0.14.2). Nothing is learned, and it can be put back from "Done and put away".
+        pulse_store.put_away_older(BRIEF, made, now)
+    return made
 
 
 # A report item's line starts with its number ("1. [kind] ..."); a report
