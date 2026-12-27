@@ -1336,7 +1336,8 @@ async def post_matrix_agent_settings(request: Request, response: Response) -> Di
     _limited("answer")
     body = await _body(request)
     return {"ok": True, **await asyncio.to_thread(lambda: _agent_call(lambda: lib.matrix_agent.set_settings(
-        body.get("profile"), body.get("depth"), body.get("brief"))))}
+        body.get("profile"), body.get("depth"), body.get("brief"),
+        unanswered=body.get("unanswered"), wait_hours=body.get("wait_hours"))))}
 
 
 @router.post("/matrix/agent/allow")
@@ -1394,6 +1395,22 @@ async def get_matrix_agent_brief(response: Response) -> Dict[str, Any]:
     _no_store(response)
     _limited("read")
     return {"ok": True, **await asyncio.to_thread(lambda: _agent_call(lib.matrix_agent.brief))}
+
+
+@router.get("/matrix/agent/unanswered")
+async def get_matrix_agent_unanswered(response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, **await asyncio.to_thread(lambda: _agent_call(lib.matrix_agent.unanswered))}
+
+
+@router.post("/matrix/agent/unanswered/done")
+async def post_matrix_agent_unanswered_done(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    await asyncio.to_thread(lambda: _agent_call(lambda: lib.matrix_agent.let_go(body.get("room"), body.get("last"))))
+    return {"ok": True}
 
 
 @router.get("/matrix/agent/session")

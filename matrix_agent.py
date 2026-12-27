@@ -48,6 +48,14 @@ ALSO_ALLOWED = frozenset({"pluk_progress_only"})
 
 DEPTHS = (0, 20, 50, 200)
 DEFAULT_DEPTH = 20
+# "Unanswered" on the Pulse page (docs/ANALYSE_PROACTIVITE.md, lot 1): how long a person's message may wait before it is
+# listed, how old it may be, and how many people a conversation may hold to count as one person writing to the user.
+WAIT_HOURS = (2, 4, 8, 24)
+DEFAULT_WAIT_HOURS = 4
+UNANSWERED_DAYS = 14
+UNANSWERED_MAX = 20
+# the user, the other person, and the bridge's own robot
+DIRECT_MEMBERS = 3
 # Depth 0: what came since the agent's last read, at most this many.
 NEW_ONLY_MAX = 50
 MAX_ALLOWED = 300
@@ -190,7 +198,8 @@ def tries_orders(text: str) -> bool:
 # ------------------------------------------------------------------ the settings
 
 def _blank() -> dict[str, Any]:
-    return {"profile": "", "depth": DEFAULT_DEPTH, "brief": False, "allowed": {}, "sessions": {}, "last_read": {}}
+    return {"profile": "", "depth": DEFAULT_DEPTH, "brief": False, "allowed": {}, "sessions": {}, "last_read": {},
+            "unanswered": False, "wait_hours": DEFAULT_WAIT_HOURS, "let_go": {}}
 
 
 def _read(folder: Optional[Path] = None) -> dict[str, Any]:
@@ -220,18 +229,25 @@ def state(folder: Optional[Path] = None) -> dict[str, Any]:
         "profile": t["profile"],
         "depth": t["depth"],
         "brief": bool(t["brief"]),
+        "unanswered": bool(t["unanswered"]),
+        "wait_hours": t["wait_hours"] if t["wait_hours"] in WAIT_HOURS else DEFAULT_WAIT_HOURS,
         "allowed": [dict(v, room=k) for k, v in sorted(t["allowed"].items(), key=lambda kv: str(kv[1].get("name", "")).lower())],
         "drafts": len(drafts),
     }
 
 
-def set_settings(profile: Any = None, depth: Any = None, brief: Any = None, folder: Optional[Path] = None) -> dict[str, Any]:
+def set_settings(profile: Any = None, depth: Any = None, brief: Any = None, folder: Optional[Path] = None,
+                 unanswered: Any = None, wait_hours: Any = None) -> dict[str, Any]:
     if profile is not None and (not isinstance(profile, str) or not _PROFILE.match(profile)):
         raise AgentError(400, "profile must be a profile's name")
     if depth is not None and depth not in DEPTHS:
         raise AgentError(400, "depth must be 0, 20, 50 or 200")
     if brief is not None and not isinstance(brief, bool):
         raise AgentError(400, "brief must be true or false")
+    if unanswered is not None and not isinstance(unanswered, bool):
+        raise AgentError(400, "unanswered must be true or false")
+    if wait_hours is not None and (isinstance(wait_hours, bool) or wait_hours not in WAIT_HOURS):
+        raise AgentError(400, "wait_hours must be 2, 4, 8 or 24")
 
     def change(t: dict[str, Any]) -> None:
         if profile is not None:
@@ -240,6 +256,10 @@ def set_settings(profile: Any = None, depth: Any = None, brief: Any = None, fold
             t["depth"] = depth
         if brief is not None:
             t["brief"] = brief
+        if unanswered is not None:
+            t["unanswered"] = unanswered
+        if wait_hours is not None:
+            t["wait_hours"] = wait_hours
 
     _change(change, folder)
     return state(folder)
@@ -261,6 +281,7 @@ def allow(room: Any, on: Any, name: Any = "", network: Any = "", depth: Any = No
         if not on:
             t["allowed"].pop(room, None)
             t["last_read"].pop(room, None)
+            t["let_go"].pop(room, None)
             return
         if room not in t["allowed"] and len(t["allowed"]) >= MAX_ALLOWED:
             raise AgentError(400, "too many conversations allowed")
@@ -651,6 +672,72 @@ def brief(folder: Optional[Path] = None, opener: Optional[Opener] = None, now: O
                       "last": float(events[0].get("origin_server_ts") or 0) / 1000 if events else 0})
     items.sort(key=lambda i: (not i["waiting"], -i["last"]))
     return {"on": True, "items": items}
+
+
+def unanswered(folder: Optional[Path] = None, opener: Optional[Opener] = None, now: Optional[float] = None) -> dict[str, Any]:
+    """For the Pulse page: the allowed conversations where one person's last message has waited for the user's answer.
+
+    Counted here, without a model and without an agent: nothing of the messages is read by anyone, nothing of them is
+    kept or sent. Only the conversations the user allowed, only when the user turned this on; never a robot's
+    conversation (``automated``), never a group (whose last message waits for nobody in particular), never a message
+    the user let go, never one older than two weeks.
+    """
+    t = _read(folder)
+    m = t.get("matrix")
+    on = bool(t["unanswered"])
+    hours = t["wait_hours"] if t["wait_hours"] in WAIT_HOURS else DEFAULT_WAIT_HOURS
+    if not on or not isinstance(m, dict) or not m.get("token"):
+        return {"on": on, "wait_hours": hours, "items": []}
+    stamp = time.time() if now is None else now
+    let_go = t["let_go"] if isinstance(t["let_go"], dict) else {}
+    items = []
+    for room, entry in list(t["allowed"].items())[:60]:
+        if entry.get("automated"):
+            continue
+        status, answer = _call("GET", m["server"], f"/_matrix/client/v3/rooms/{urllib.parse.quote(room, safe='')}/messages",
+                               token=m["token"], opener=opener,
+                               query={"dir": "b", "limit": "20", "filter": json.dumps({"types": ["m.room.message", "m.sticker"]})})
+        if status != 200:
+            continue
+        events = [e for e in (answer.get("chunk") or []) if isinstance(e, dict) and e.get("content")]
+        if not events or events[0].get("sender") == m.get("user_id"):
+            continue
+        last = float(events[0].get("origin_server_ts") or 0) / 1000
+        waited = stamp - last
+        if waited < hours * 3600 or waited > UNANSWERED_DAYS * 86400:
+            continue
+        gone = let_go.get(room)
+        if isinstance(gone, (int, float)) and not isinstance(gone, bool) and last <= float(gone):
+            continue
+        # how many in a row came since the user's last word, and when the first of them came
+        run = []
+        for e in events:
+            if e.get("sender") == m.get("user_id"):
+                break
+            run.append(e)
+        if len({e.get("sender") for e in run}) > 1 or len(_names(m, room, opener)) > DIRECT_MEMBERS:
+            continue
+        items.append({"room": room, "name": entry.get("name", ""), "network": entry.get("network", ""),
+                      "count": len(run), "last": last,
+                      "since": float(run[-1].get("origin_server_ts") or 0) / 1000})
+    items.sort(key=lambda i: -i["last"])
+    return {"on": True, "wait_hours": hours, "items": items[:UNANSWERED_MAX]}
+
+
+def let_go(room: Any, last: Any, folder: Optional[Path] = None) -> None:
+    """The user needs no reminder for what waits in ``room`` up to ``last``: it comes back only with a newer message."""
+    if not isinstance(room, str) or not _ROOM.match(room):
+        raise AgentError(400, "room must be a room id")
+    if isinstance(last, bool) or not isinstance(last, (int, float)) or last <= 0:
+        raise AgentError(400, "last must be a moment")
+
+    def change(t: dict[str, Any]) -> None:
+        if room in t["allowed"]:
+            t["let_go"][room] = float(last)
+        for gone in [r for r in t["let_go"] if r not in t["allowed"]]:
+            t["let_go"].pop(gone, None)
+
+    _change(change, folder)
 
 
 # ------------------------------------------------------------------ Hermes
