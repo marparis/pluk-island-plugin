@@ -326,6 +326,13 @@ def register(ctx: Any) -> None:
         cron_bot_chat.install()
     except Exception:  # noqa: BLE001 - Hermes' own delivery stays
         logger.info("pluk_notify: cron reports keep Hermes' own Bot Chat delivery", exc_info=True)
+    try:
+        # A script-only job's output goes to « Reçus » too (cron_received.py): Hermes' Inbox cannot take it
+        from . import cron_received
+
+        cron_received.install(_profile)
+    except Exception:  # noqa: BLE001 - Hermes' own delivery stays
+        logger.info("pluk_notify: script jobs' output is not filed in the Inbox", exc_info=True)
     if hasattr(ctx, "on_unload"):
         try:
             ctx.on_unload(_unload)
@@ -425,9 +432,10 @@ def _register_progress_tool(ctx: Any) -> None:
 
 
 def _unload() -> None:
-    from . import cron_bot_chat, delivery, work_hooks
+    from . import cron_bot_chat, cron_received, delivery, work_hooks
 
     cron_bot_chat.uninstall()
+    cron_received.uninstall()
     work_hooks.unload()
     try:
         from . import todos

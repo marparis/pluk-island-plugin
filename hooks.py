@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from . import events, handoffs, unasked, watches, goals
+from . import events, handoffs, received, unasked, watches, goals
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -694,6 +694,7 @@ class Hooks:
         turn_id = _text(kwargs.get("turn_id"))
         if self._scheduled(platform):
             self._after_scheduled(session_id, response)
+            self._file_received(session_id, response)
         if self._work is not None and self._work.turn_ended(session_id, response):
             return  # a workstream's turn tells its Bot Chat, whose answer is the one push
         title = ""
@@ -751,6 +752,28 @@ class Hooks:
             return self._store().settings()["inbox_push"] is not False
         except Exception:  # noqa: BLE001 - when it cannot be read, the push goes out as before
             return True
+
+    def _file_received(self, session_id: str, response: Any) -> None:
+        """A scheduled run whose job delivers to the Inbox is kept in the plugin's own list (received.py), whatever the
+        profile and whoever is at the computer: Hermes' Inbox answers for one profile only, and not on every host. A
+        run with nothing to say is not kept. Never stops the push."""
+        try:
+            text = response if isinstance(response, str) else ""
+            body = events.plain_text(text)
+            if not body or events.is_silent_response(text) or unasked.is_nothing_new(body):
+                return
+            job_id = watches.job_of(session_id)
+            if not job_id:
+                return
+            from cron import jobs
+
+            job = jobs.get_job(job_id) or {}
+            deliver = job.get("deliver")
+            if not (isinstance(deliver, str) and any(part.strip().lower() == "inbox" for part in deliver.split(","))):
+                return
+            received.add(self._profile(), session_id, job_id, job.get("name"), body, folder=self._store().folder)
+        except Exception:  # noqa: BLE001 - the reply goes out whatever this does
+            logger.debug("pluk_notify: a scheduled run could not be filed", exc_info=True)
 
     @staticmethod
     def _filed_in_inbox(session_id: str) -> bool:

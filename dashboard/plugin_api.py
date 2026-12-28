@@ -42,6 +42,9 @@ them. Nothing new listens on the network.
     /boards/card-state, /boards/export, /boards/runtime.js  pluk_show's interactive cards (cards_api.py)
     GET  /memory    a profile's memory, entry by entry (MEMORY.md: what the agent learned; USER.md: what it knows of the user)
     POST /memory    adds, corrects or forgets one entry, through Hermes' own memory store (memory_files.py)
+    GET  /received  what the scheduled jobs sent to the Inbox, on every profile (received.py): ?limit=; the shape of
+                    Hermes' `inbox.list`, each item with its profile
+    POST /received/read  {session_id, read?: true}: one run read or unread; the shape of Hermes' `inbox.read`
     GET  /todos     the user's task list (todos.py), open items first
     POST /todos     adds one: {text, due?: "YYYY-MM-DD[ HH:MM]", zone?}; an item with a time is reminded by push
     POST /todos/{id}  ticks, unticks, renames or moves one: {done?, text?, due?, zone?}
@@ -109,7 +112,7 @@ def _library() -> Any:
         package.__path__ = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]  # type: ignore[attr-defined]
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
-                                    for name in ("store", "delivery", "sealing", "events", "cli", "gemini", "updater",
+                                    for name in ("store", "received", "delivery", "sealing", "events", "cli", "gemini", "updater",
                                                  "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "cards_api", "matrix_push", "matrix_agent", "devices_sync_api")})
 
 
@@ -1051,6 +1054,27 @@ async def post_in_use(request: Request, response: Response) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(error)) from None
     held = await asyncio.to_thread(lambda: lib.in_use.mark(lib.store.data_dir(), device, hold))
     return {"ok": True, "in_use": held}
+
+
+@router.get("/received")
+async def get_received(response: Response, limit: int = Query(200)) -> Dict[str, Any]:
+    """What the scheduled jobs sent to the Inbox, on every profile, newest first (received.py)."""
+    _no_store(response)
+    _limited("read")
+    return {"ok": True, **await asyncio.to_thread(lambda: lib.received.listing(limit))}
+
+
+@router.post("/received/read")
+async def post_received_read(request: Request, response: Response) -> Dict[str, Any]:
+    """{session_id, read?: true}: one run read or unread."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        took = await asyncio.to_thread(lambda: lib.received.set_read(body.get("session_id"), body.get("read", True)))
+    except lib.received.ReceivedError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    return {"ok": True, **took}
 
 
 @router.get("/cron-act")
