@@ -51,6 +51,12 @@ NEEDED = ("plugin.yaml", "__init__.py", "hooks.py", "store.py", "updater.py", "d
 IDLE_S = 120.0
 # A turn that never said it ended (a crash inside Hermes) stops counting after this long.
 TURN_FORGOTTEN_S = 2 * 3600.0
+# The hooks that say a session's turn is over. `on_session_end` alone was not enough: a run that never says it (a
+# scheduled one, it seems) left its process counted as busy for two hours, so it kept running the old plugin long
+# after the others had restarted (the Dashboard at once, the gateway 31 minutes later, and the phone's
+# notifications stopped in between). A turn that goes on after one of these (a hook heard per model call, on some
+# Hermes) says so with its next hook, within the IDLE_S every restart waits for.
+TURN_END_HOOKS = frozenset({"on_session_end", "post_llm_call", "agent_loop_stopped"})
 # Two services never restart closer than this: one at a time.
 RESTART_GAP_S = 90.0
 WATCH_EVERY_S = 30.0
@@ -126,14 +132,39 @@ def note_hook(name: str, session_id: Any = None) -> None:
         with shared.lock:
             shared.last_activity = now
             if isinstance(session_id, str) and session_id:
-                if name == "on_session_end":
+                if name in TURN_END_HOOKS:
                     shared.turns.pop(session_id, None)
+                    _last_hook.pop(session_id, None)
                 else:
                     shared.turns[session_id] = now
+                    _last_hook[session_id] = name
                     while len(shared.turns) > 500:
                         del shared.turns[next(iter(shared.turns))]
     except Exception:  # noqa: BLE001
         pass
+
+
+# What holds a restart back, for the journal: each session's last hook (this load's own note, never an id in a log).
+_last_hook: dict[str, str] = {}
+_said_held_at = 0.0
+HELD_SAID_EVERY_S = 600.0
+
+
+def _say_held(unit: str) -> None:
+    """Says in the journal, now and then, why a due restart waits: how many turns, their last hooks, the oldest's age."""
+    global _said_held_at
+    now = time.monotonic()
+    if now - _said_held_at < HELD_SAID_EVERY_S:
+        return
+    _said_held_at = now
+    shared = _shared()
+    with shared.lock:
+        turns = dict(shared.turns)
+        quiet = now - shared.last_activity
+    hooks = sorted({_last_hook.get(session, "?") for session in turns})
+    oldest = max((now - seen for seen in turns.values()), default=0.0)
+    logger.info("pluk_notify: %s waits to restart: %d turn(s) still counted (last hooks: %s; oldest heard %d s ago), "
+                "last activity %d s ago", unit, len(turns), ", ".join(hooks) or "-", oldest, quiet)
 
 
 def idle(now: float | None = None) -> bool:
@@ -142,6 +173,7 @@ def idle(now: float | None = None) -> bool:
     with shared.lock:
         for session in [s for s, seen in shared.turns.items() if now - seen > TURN_FORGOTTEN_S]:
             del shared.turns[session]
+            _last_hook.pop(session, None)
         return not shared.turns and now - shared.last_activity >= IDLE_S
 
 
@@ -316,7 +348,12 @@ def _grace_stale() -> bool:
 
 def restart_if_due(unit: str) -> bool:
     newer = disk_version() != loaded_version()
-    if not (newer or _grace_stale()) or not idle() or not _my_turn(time.time()):
+    if not (newer or _grace_stale()):
+        return False
+    if not idle():
+        _say_held(unit)
+        return False
+    if not _my_turn(time.time()):
         return False
     if newer:
         logger.info("pluk_notify: %s restarts to load version %s", unit, disk_version())
