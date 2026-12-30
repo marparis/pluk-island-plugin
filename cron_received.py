@@ -60,11 +60,57 @@ def file_script(job: Any, content: Any, profile: str, *, for_failure: bool = Fal
                         script=True)
 
 
+def _run_session(job: dict) -> str:
+    """The session of this fire's run, as Hermes' own Inbox finds it (cron.inbox): the job's run whose execution is
+    this fire's. "" when it cannot be told."""
+    from cron import inbox
+    from persistence_assembly import open_persistence, profile_scope
+
+    found = inbox._run_session(open_persistence(profile_scope()), job)
+    return found if isinstance(found, str) else ""
+
+
+def file_agent(job: Any, content: Any, profile: str, *, folder: Any = None, now: float | None = None,
+               session: Callable[[dict], str] = _run_session) -> bool:
+    """Files an agent's run whose job delivers to the Inbox, from the delivery itself. The hook that sees the run end
+    (hooks.post_llm_call) files it too, by the run Hermes says the turn is inside; this is the second way, for a
+    Hermes where that cannot be read: since 1.0 a run's session is named like a local chat, and on 2026-12-29 nothing
+    reached « Reçus » for that reason. The same session filed twice is one item (received.add). False when it is not
+    such a run, says nothing, or its session cannot be found."""
+    from . import events, received, unasked
+
+    if not isinstance(job, dict) or job.get("no_agent") is True or not isinstance(content, str):
+        return False
+    job_id, deliver = job.get("id"), job.get("deliver")
+    if not isinstance(job_id, str) or not job_id or not isinstance(deliver, str):
+        return False
+    if not any(part.strip().lower() == "inbox" for part in deliver.split(",")):
+        return False
+    body = events.plain_text(content)
+    if not body or events.is_silent_response(content) or unasked.is_nothing_new(body):
+        return False
+    try:
+        session_id = session(job)
+    except Exception:  # noqa: BLE001 - a Hermes without it
+        return False
+    if not session_id:
+        return False
+    try:
+        from . import cron_runs
+
+        cron_runs.remember(session_id, job_id)
+    except Exception:  # noqa: BLE001
+        pass
+    return received.add(profile, session_id, job_id, job.get("name"), body, folder=folder, now=now)
+
+
 def _replacement(original: Callable[..., Any], profile: Callable[[], str]) -> Callable[..., Any]:
     def _deliver_result(job: Any, content: Any, *args: Any, **kwargs: Any) -> Any:
         try:
             if file_script(job, content, profile(), for_failure=bool(kwargs.get("for_failure", False))):
                 logger.info("pluk_notify: script job %s's output filed in the Inbox", job.get("id", "?"))
+            elif not kwargs.get("for_failure") and file_agent(job, content, profile()):
+                logger.info("pluk_notify: job %s's run filed in the Inbox", job.get("id", "?"))
         except Exception:  # noqa: BLE001 - Hermes' own delivery always runs
             logger.info("pluk_notify: a script job's output was not filed", exc_info=True)
         return original(job, content, *args, **kwargs)

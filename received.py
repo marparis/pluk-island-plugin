@@ -20,6 +20,11 @@ from typing import Any
 
 FILE = "received.json"
 KEY = "items"
+# The runs that said nothing ([SILENT], "rien de neuf") of a job that files in « Reçus »: not shown there, but named,
+# so the apps leave their sessions out of the Sessions list too (the user's word, 29/12: a scheduled task's run does
+# not belong in Sessions, whether it had something to say or not).
+QUIET = "quiet"
+MAX_QUIET = 400
 # What the apps ask for at most in one read (Hermes' own limit), and what is kept.
 MAX_ITEMS = 200
 MAX_PREVIEW = 600
@@ -54,6 +59,32 @@ def _load(folder: Path) -> list[dict[str, Any]]:
     value = _read_json(folder / FILE)
     rows = value.get(KEY) if isinstance(value, dict) else None
     return [row for row in rows if isinstance(row, dict) and isinstance(row.get("session_id"), str)] if isinstance(rows, list) else []
+
+
+def _quiet(folder: Path, now: float) -> list[dict[str, Any]]:
+    from .store import _read_json
+
+    value = _read_json(folder / FILE)
+    rows = value.get(QUIET) if isinstance(value, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    fresh = [row for row in rows if isinstance(row, dict) and isinstance(row.get("session_id"), str)
+             and now - float(row.get("at") or 0) < KEEP_S]
+    return fresh[-MAX_QUIET:]
+
+
+def add_quiet(session_id: Any, *, folder: Path | None = None, now: float | None = None) -> bool:
+    """Names a run that said nothing. False when it is not a session this list can hold."""
+    from .store import _exclusive, _write_json
+
+    if not isinstance(session_id, str) or not _SESSION.match(session_id):
+        return False
+    stamp = time.time() if now is None else now
+    home = _folder(folder)
+    with _exclusive(home):
+        rows = [row for row in _quiet(home, stamp) if row["session_id"] != session_id]
+        rows.append({"session_id": session_id, "at": stamp})
+        _write_json(home / FILE, {KEY: _kept(_load(home), stamp), QUIET: rows[-MAX_QUIET:]})
+    return True
 
 
 def _kept(rows: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
@@ -96,7 +127,9 @@ def add(profile: Any, session_id: Any, job_id: Any, job_name: Any, preview: Any,
     with _exclusive(home):
         rows = [old for old in _load(home) if old.get("session_id") != session_id]
         rows.append(row)
-        _write_json(home / FILE, {KEY: _kept(rows, stamp)})
+        # a run that answers after all is no longer a quiet one
+        quiet = [q for q in _quiet(home, stamp) if q["session_id"] != session_id]
+        _write_json(home / FILE, {KEY: _kept(rows, stamp), QUIET: quiet})
     return True
 
 
@@ -116,7 +149,8 @@ def listing(limit: Any = None, *, folder: Path | None = None, now: float | None 
         "running": False,
         **({"script": True, "text": row.get("text") or row.get("preview") or ""} if row.get("script") is True else {}),
     } for row in rows[:size]]
-    return {"items": items, "unread_count": sum(1 for row in rows if row.get("unread") is not False)}
+    return {"items": items, "unread_count": sum(1 for row in rows if row.get("unread") is not False),
+            "quiet": [row["session_id"] for row in _quiet(_folder(folder), stamp)]}
 
 
 def set_read(session_id: Any, read: Any = True, *, folder: Path | None = None) -> dict[str, Any]:
@@ -134,5 +168,25 @@ def set_read(session_id: Any, read: Any = True, *, folder: Path | None = None) -
         if found is None:
             raise ReceivedError("no such run", 404)
         found["unread"] = not read
-        _write_json(home / FILE, {KEY: rows})
+        _write_json(home / FILE, {KEY: rows, QUIET: _quiet(home, time.time())})
     return {"session_id": session_id, "unread": not read}
+
+
+def remove(session_id: Any, *, folder: Path | None = None, now: float | None = None) -> dict[str, Any]:
+    """Takes one run out of the list (0.15.6). It stays named among the quiet ones, so the apps do not put its
+    session back in their Sessions list."""
+    from .store import _exclusive, _write_json
+
+    if not isinstance(session_id, str) or not _SESSION.match(session_id):
+        raise ReceivedError("`session_id` names a run")
+    stamp = time.time() if now is None else now
+    home = _folder(folder)
+    with _exclusive(home):
+        rows = _load(home)
+        left = [row for row in rows if row.get("session_id") != session_id]
+        if len(left) == len(rows):
+            raise ReceivedError("no such run", 404)
+        quiet = [row for row in _quiet(home, stamp) if row["session_id"] != session_id]
+        quiet.append({"session_id": session_id, "at": stamp})
+        _write_json(home / FILE, {KEY: left, QUIET: quiet[-MAX_QUIET:]})
+    return {"session_id": session_id, "removed": True}

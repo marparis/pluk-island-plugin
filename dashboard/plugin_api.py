@@ -37,6 +37,9 @@ them. Nothing new listens on the network.
     /pulse...       Pulse, the assistant that speaks first (pulse_api.py lists its routes)
     /workstreams... a bot's work: its workstreams, their settings and the user's actions on them (work_api.py)
     /quick-commands... the watch's quick commands, made in the app, run without a model (quick_commands_api.py)
+    /dictation-words... the dictation's personal word list, shared between the devices (dictation_words_api.py)
+    /timed-calls... the calls an agent set for later: listed, and removed (timed_calls_api.py)
+    /reply-threads  a conversation's reply threads, the same on every device (reply_threads_api.py)
     /boards/pins... the boards pinned in the Brief, kept up to date by Pulse (board_pins_api.py)
     /notifications/clear(s), /chats/sync, /pluk-settings...  devices kept in step (devices_sync_api.py lists them)
     /boards/card-state, /boards/export, /boards/runtime.js  pluk_show's interactive cards (cards_api.py)
@@ -45,6 +48,7 @@ them. Nothing new listens on the network.
     GET  /received  what the scheduled jobs sent to the Inbox, on every profile (received.py): ?limit=; the shape of
                     Hermes' `inbox.list`, each item with its profile
     POST /received/read  {session_id, read?: true}: one run read or unread; the shape of Hermes' `inbox.read`
+    POST /received/remove  {session_id}: one run out of the list (it stays out of the apps' Sessions list)
     GET  /todos     the user's task list (todos.py), open items first
     POST /todos     adds one: {text, due?: "YYYY-MM-DD[ HH:MM]", zone?}; an item with a time is reminded by push
     POST /todos/{id}  ticks, unticks, renames or moves one: {done?, text?, due?, zone?}
@@ -113,7 +117,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "received", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "board_pins_api", "cards_api", "matrix_push", "matrix_agent", "devices_sync_api")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "dictation_words_api", "timed_calls_api", "reply_threads_api", "board_pins_api", "cards_api", "matrix_push", "matrix_agent", "devices_sync_api")})
 
 
 lib = _library()
@@ -124,6 +128,12 @@ router.include_router(lib.pulse_api.router)
 router.include_router(lib.work_api.router)
 # The watch's quick commands (quick_commands_api.py; docs/PLAN_VEILLE_2026-12-19.md lot 6)
 router.include_router(lib.quick_commands_api.router)
+# The dictation's personal word list, shared between the devices (dictation_words_api.py; docs/PLAN_VEILLE_2026-12-28.md lot 7)
+router.include_router(lib.dictation_words_api.router)
+# The calls an agent set for later, listed and removed (timed_calls_api.py; docs/PLAN_VEILLE_2026-12-28.md lot 6)
+router.include_router(lib.timed_calls_api.router)
+# A conversation's reply threads (reply_threads_api.py; docs/PLAN_VEILLE_2026-12-28.md lot 10a)
+router.include_router(lib.reply_threads_api.router)
 # The boards pinned in the Brief, refreshed by Pulse (board_pins_api.py; docs/PLAN_VEILLE_2026-12-19.md lot 5c)
 router.include_router(lib.board_pins_api.router)
 # Devices kept in step: notifications cleared everywhere, drafts and starred chats, Hermes and PLUK's settings
@@ -1077,6 +1087,19 @@ async def post_received_read(request: Request, response: Response) -> Dict[str, 
     return {"ok": True, **took}
 
 
+@router.post("/received/remove")
+async def post_received_remove(request: Request, response: Response) -> Dict[str, Any]:
+    """{session_id}: one run out of the list; its session stays out of the apps' Sessions list."""
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    try:
+        took = await asyncio.to_thread(lambda: lib.received.remove(body.get("session_id")))
+    except lib.received.ReceivedError as error:
+        raise HTTPException(status_code=error.status, detail=str(error)) from None
+    return {"ok": True, **took}
+
+
 @router.get("/cron-act")
 async def get_cron_act(response: Response) -> Dict[str, Any]:
     """The scheduled jobs delivered to a Bot Chat that the bot acts on; any other just shows its report there, with no
@@ -1156,7 +1179,7 @@ def deny_here(entry: Dict[str, Any], reason: str, choice: str = "deny") -> bool:
     """Answers the approval [entry] names where this process can reach it: Hermes' own approval queue (a session the
     Dashboard's TUI gateway runs), else the session's own prompts (Hermes 1.0 runs the chats on a session authority,
     whose approvals are not in that queue: the phone's card answered "elsewhere" for a turn begun in the Cockpit,
-    2026-12-27)."""
+    2026-12-27). Allowing ("once") reaches only the approval with the very same command."""
     return _queue_answer(entry, reason, choice) or _session_answer(entry, choice)
 
 
@@ -1177,7 +1200,9 @@ def _session_answer(entry: Dict[str, Any], choice: str) -> bool:
         return False
     command = entry.get("command") or ""
     same = [p for p in pending if str(p.get("command") or "")[:4000] == command]
-    if len(same) != 1 and len(pending) != 1:
+    if len(same) != 1 and (choice == "once" or len(pending) != 1):
+        # "once" allows a command: only the very one the user read, never "the only one waiting" (an old row, and
+        # another command waiting by now, would be allowed unseen). A refusal may fall on the only one: it runs nothing.
         log.info("pluk_notify: an approval answered from the app matched %d of %d waiting", len(same), len(pending))
         return False  # cannot tell which one is meant: never guess on a decision
     target = same[0] if len(same) == 1 else pending[0]
@@ -1211,8 +1236,8 @@ def _queue_answer(entry: Dict[str, Any], reason: str, choice: str = "deny") -> b
         return False
     command = entry.get("command") or ""
     same = [p for p in pending if isinstance(p, dict) and str(p.get("command") or "")[:4000] == command]
-    if len(same) != 1 and len(pending) != 1:
-        return False  # cannot tell which one is meant: never guess on a decision
+    if len(same) != 1 and (choice == "once" or len(pending) != 1):
+        return False  # cannot tell which one is meant: never guess on a decision; "once" needs the very command read
     target = same[0] if len(same) == 1 else pending[0]
     request_id = target.get("request_id") if isinstance(target.get("request_id"), str) else None
     try:

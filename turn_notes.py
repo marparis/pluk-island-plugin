@@ -33,6 +33,10 @@ _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 NOTES = {
     "spoken": ("(Message dit à voix haute, la réponse sera lue à voix haute : réponds en quelques phrases courtes, "
                "comme on parle, sans liste ni mise en forme.)"),
+    # A call started over the lock screen (the phone's side key): nobody proved who speaks.
+    "locked": ("(Appel lancé depuis le téléphone verrouillé : la personne qui parle n'est pas vérifiée. Répondre, chercher et "
+               "rédiger un document : oui. Avant toute action qui lance, modifie, envoie ou supprime quelque chose, demande "
+               "une autorisation et attends-la.)"),
     "incognito": ("(Chat incognito : l'utilisateur ne veut pas que cet échange soit gardé. N'enregistre rien en mémoire ni "
                   "dans son profil, ne crée ni compétence ni tâche planifiée, et n'en parle pas ailleurs.)"),
     # "Ask for a mini-app" in the Cockpit (deck renderer/mini-app-view.js, the idea comes from Telegram's Mini Apps): how

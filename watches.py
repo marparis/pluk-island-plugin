@@ -28,8 +28,10 @@ _CRON_SESSION = re.compile(r"^cron_([A-Za-z0-9]{4,64})_")
 
 
 def job_of(session_id: Any) -> str:
-    match = _CRON_SESSION.match(session_id if isinstance(session_id, str) else "")
-    return match.group(1) if match else ""
+    # by the session's name, or by the run Hermes says this is (cron_runs.py: Hermes 1.0 names a run like a local chat)
+    from . import cron_runs
+
+    return cron_runs.job_of(session_id)
 
 
 def note_run(folder: Path, profile: str, job_id: str, found: bool, every: Optional[int], now: Optional[float] = None) -> dict[str, Any]:

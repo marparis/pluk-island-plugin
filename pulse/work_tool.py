@@ -1496,17 +1496,26 @@ def _start(home: Path, store: work_store.Store, broker: work_broker.Broker, args
         # The title names its session, and that one names the coordinator.
         return {"ok": False, "error": "title", "note": "That's the coordinator's own title. Give the workstream "
                                                        "one that says what it's doing."}
-    if not args.get("new"):
+
+    def like_it() -> Optional[dict]:
         alike = _related(store, title, instructions, str(args.get("cwd") or "").strip())
-        if alike:
-            named = "; ".join(f"{work.ref} ({why})" for work, why in alike[:3])
-            return {"ok": False, "error": "similar_work",
-                    "similar": [{**_row(work), "why": why} for work, why in alike[:3]],
-                    "note": f"Work that's open or just finished looks like the same task, covers part of it or did "
-                            "the step before it: "
-                            f"{named}. Send it there with work_send: work that finished or sits idle picks it "
-                            "up where it left off, with everything it already knows and no new brief. Call "
-                            "work_start again with new=true only if this really is separate work."}
+        if not alike:
+            return None
+        named = "; ".join(f"{work.ref} ({why})" for work, why in alike[:3])
+        return {"ok": False, "error": "similar_work",
+                "similar": [{**_row(work), "why": why} for work, why in alike[:3]],
+                "note": f"Work that's open or just finished looks like the same task, covers part of it or did "
+                        "the step before it: "
+                        f"{named}. Send it there with work_send: work that finished or sits idle picks it "
+                        "up where it left off, with everything it already knows and no new brief. Call "
+                        "work_start again with new=true only if this really is separate work."}
+
+    looked_upto = None
+    if not args.get("new"):
+        looked_upto = store.started_upto()  # before the look, so what starts during it counts as after
+        refused_like = like_it()
+        if refused_like:
+            return refused_like
     limit = store.max_running()
     cwd = str(args.get("cwd") or "").strip()
     if work_trees.missing(cwd):
@@ -1542,9 +1551,19 @@ def _start(home: Path, store: work_store.Store, broker: work_broker.Broker, args
         "session": room.session_id}
     reply_to = {"to": "coordinator", "session": coordinator} if room is None else _room_reply(room)
     executor = {"bot": work_broker.profile_of(home), **({"model": picked} if picked else {})}
-    work = store.add("workstream", title=title, goal=instructions, coordinator=coordinator,
-                     requested_by=requested_by, executor=executor,
-                     reply_to=reply_to, cwd=cwd, running_limit=limit)
+    while True:
+        try:
+            work = store.add("workstream", title=title, goal=instructions, coordinator=coordinator,
+                             requested_by=requested_by, executor=executor,
+                             reply_to=reply_to, cwd=cwd, running_limit=limit, looked_upto=looked_upto)
+            break
+        except work_store.StartedMeanwhile as error:
+            # The same task handed out twice at once (two calls in one turn, or two Hermes processes on this
+            # home): each looked before the other's row was there (notifier 2048f4a).
+            looked_upto = error.upto
+            refused_like = like_it()
+            if refused_like:
+                return refused_like
     if work is None:
         running = [_row(work) for work in store.list(active_only=True) if work.kind == "workstream"
                    and not _from_call(work) and work.status in ("starting", "running", "needs_you")]

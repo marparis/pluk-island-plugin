@@ -276,6 +276,13 @@ class Guard:
         if isinstance(session_id, str) and (CRON_SESSION.match(session_id) or session_id in self._unattended):
             return True
         try:
+            from . import cron_runs
+
+            if cron_runs.is_run(session_id):  # Hermes 1.0 names a run like a local chat (cron_runs.py)
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             return bool(self._ambient())
         except Exception:  # noqa: BLE001
             return False

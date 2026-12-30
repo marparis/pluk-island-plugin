@@ -48,6 +48,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Optional, Sequence
@@ -553,8 +554,10 @@ def worker_tasks(home: Path, cards: Iterable[dict]) -> dict[tuple[str, str], str
 # 2026-12-03) when that chat is a messaging platform's, where acting would
 # carry on in that thread, or hasn't moved in this long, so reopening it lands
 # out of context. Hermes' platforms that aren't a person's thread stay chats.
+# A scheduled job's run is never one to act in: Hermes refuses its messages
+# (cron_session_read_only, hermes-conduit issue 5522).
 DO_IT_IDLE_S = 3 * 86400.0
-GATEWAY, IDLE = "gateway", "idle"
+GATEWAY, IDLE, CRON = "gateway", "idle", "cron"
 _NOT_A_THREAD = frozenset({"api_server", "webhook", "msgraph_webhook", "relay", "homeassistant"})
 
 
@@ -562,7 +565,7 @@ def do_it_elsewhere(home: Path, cards: Iterable[dict], *, now: float,
                     skip: Iterable[tuple[str, str]] = ()) -> dict[tuple[str, str], str]:
     """The cards' chats Do it goes past by default, by (profile, chat_id):
     GATEWAY for a messaging platform's chat, IDLE for one that hasn't moved
-    in ``DO_IT_IDLE_S``. ``skip``: chats Do it never opens anyway (Pulse's
+    in ``DO_IT_IDLE_S``, CRON for a scheduled job's run. ``skip``: chats Do it never opens anyway (Pulse's
     own, a Kanban task's worker). A profile whose chats can't be read is
     left out, and its cards' Do it opens their chat as before."""
     skipped = set(skip)
@@ -581,7 +584,9 @@ def do_it_elsewhere(home: Path, cards: Iterable[dict], *, now: float,
         except hermes.HermesUnreadable:
             continue
         for chat, (source, moved) in places.items():
-            if source not in _NOT_A_THREAD and reply_sources.is_messaging(source):
+            if source == "cron":
+                found[(profile, chat)] = CRON
+            elif source not in _NOT_A_THREAD and reply_sources.is_messaging(source):
                 found[(profile, chat)] = GATEWAY
             elif moved and now - moved > DO_IT_IDLE_S:
                 found[(profile, chat)] = IDLE
@@ -1408,6 +1413,31 @@ def check_found(pulse_store: store.PulseStore, home: Path, llm: Llm, *, zone: tz
     _store_found_times(pulse_store, checked, now)
 
 
+def has_its_time(item: dict) -> bool:
+    """Whether an item's reminder has a time of its own: a commitment said
+    with one, or anything the user asked Pulse to bring up. Its checks run
+    when they're due (pulse._maybe_reminders), not at the next memory run,
+    which leaves them alone, so none is checked twice."""
+    return item["kind"] == COMMITMENT and not waits_for_place(item) \
+        and (bool(item.get("asked")) or "T" in str(item.get("due") or ""))
+
+
+def reminders_due(pulse_store: store.PulseStore, now: float, ahead_s: float = 0.0) -> tuple[list[int], Optional[float]]:
+    """The items with a time of their own whose check is due (``has_its_time``),
+    and when the next one after them is, if that's within ``ahead_s``."""
+    if learning.level(pulse_store, FOLLOWUP) == "off":
+        return [], None  # run() checks nothing
+    due: list[int] = []
+    for row in pulse_store.due_followups(now + ahead_s):  # soonest first
+        item = pulse_store.item(row["item_id"])
+        if item is None or not has_its_time(item):
+            continue
+        if row["next_check_at"] > now:
+            return due, float(row["next_check_at"])
+        due.append(row["item_id"])
+    return due, None
+
+
 def moment_due(pulse_store: store.PulseStore, now: float) -> list[int]:
     """The items whose check is due because the user just got to (or left)
     the place they wait for (``place_reached``)."""
@@ -1417,10 +1447,11 @@ def moment_due(pulse_store: store.PulseStore, now: float) -> list[int]:
 
 def run(pulse_store: store.PulseStore, home: Path, llm: Llm, *, zone: tzinfo, now: float,
         still_leader: Callable[[], bool], budget: float, done: Optional[dict[str, int]] = None,
-        only: Optional[Collection[int]] = None) -> None:
+        only: Optional[Collection[int]] = None, skip: Optional[Callable[[dict], bool]] = None) -> None:
     """Checks the promises and commitments that are due, soonest first, while the budget
     and the lease last, after the chats a Do it opened. ``only``: just these
-    items' checks (``moment_due``'s), and no Do it reads."""
+    items' checks (``moment_due``'s, ``reminders_due``'s), and no Do it reads.
+    ``skip``: the items another run checks (``has_its_time``)."""
     done = {} if done is None else done
     if only is None:
         check_acts(pulse_store, home, llm, zone=zone, now=now, still_leader=still_leader, budget=budget, done=done)
@@ -1437,6 +1468,8 @@ def run(pulse_store: store.PulseStore, home: Path, llm: Llm, *, zone: tzinfo, no
         item = pulse_store.item(row["item_id"])
         if item is None or item["status"] != "open" or item["superseded_at"] is not None:
             pulse_store.end_followups(keep=set(), now=now, only=row["item_id"])
+            continue
+        if skip is not None and skip(item):
             continue
         if mute(pulse_store, item, row, now):
             continue
@@ -1539,6 +1572,8 @@ def run(pulse_store: store.PulseStore, home: Path, llm: Llm, *, zone: tzinfo, no
             if current is None or current["status"] != "open" or current["superseded_at"] is not None:
                 pulse_store.end_followups(keep=set(), now=now, only=item["id"])
                 continue  # closed by the user (or the chat) during the call
+            if waits_for_place(current) and not place:
+                continue  # said with a place during the call: it waits for that (schedule)
             _tell(pulse_store, item, row, news=outcome["news"], why=outcome["why"], checks=checks, now=now,
                   timing=timing)
             continue
@@ -1605,15 +1640,20 @@ def _tell_reminder(pulse_store: store.PulseStore, item_id: int, *, news: str, wh
             _note(pulse_store, item, silence.HELD, now, next_at=held_until, text=news)
 
 
+# The memory run and the reminders' own run count the day's reminders on two threads.
+_told_lock = threading.Lock()
+
+
 def _hold_reminder(pulse_store: store.PulseStore, now: float) -> Optional[float]:
     """When a reminder can go: None for now (and it's counted, as one made
     ready today), else when the oldest of today's reminders (the nudge
     level's number) is a day old."""
     per_day = learning.nudging(pulse_store)["reminders"]
-    told = _reminders_today(pulse_store, now)
-    if len(told) >= per_day:
-        return told[-per_day] + 86400.0
-    pulse_store.set(REMINDERS_TOLD, told + [now])
+    with _told_lock:
+        told = _reminders_today(pulse_store, now)
+        if len(told) >= per_day:
+            return told[-per_day] + 86400.0
+        pulse_store.set(REMINDERS_TOLD, told + [now])
     return None
 
 
@@ -1625,7 +1665,8 @@ def _reminders_today(pulse_store: store.PulseStore, now: float) -> list[float]:
 
 def _count_reminder(pulse_store: store.PulseStore, now: float) -> None:
     """Counts a reminder that goes whatever the day's count: one for a place."""
-    pulse_store.set(REMINDERS_TOLD, _reminders_today(pulse_store, now) + [now])
+    with _told_lock:
+        pulse_store.set(REMINDERS_TOLD, _reminders_today(pulse_store, now) + [now])
 
 
 def _note(pulse_store: store.PulseStore, item: dict, decision: str, now: float, *, next_at: Optional[float] = None,

@@ -77,7 +77,9 @@ def remove(fact_id: Any, folder: Optional[Path] = None) -> list[dict[str, Any]]:
 
 def context_for(session_id: Any, folder: Optional[Path] = None) -> str:
     """The list as a scheduled job's turn reads it; "" for any other turn or an empty list."""
-    if not isinstance(session_id, str) or not session_id.startswith("cron_"):
+    from . import cron_runs
+
+    if not cron_runs.is_run(session_id):  # by its name or by the run Hermes says this is (Hermes 1.0: local-<hex>)
         return ""
     rows = facts(folder)
     if not rows:

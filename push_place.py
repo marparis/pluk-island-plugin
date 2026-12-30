@@ -100,13 +100,15 @@ def chat_root(session_id: Any, home: Optional[Path] = None) -> str:
 
 def job_name(session_id: str, reader: Optional[Callable[[str], Any]] = None) -> str:
     """The name of the scheduled job whose run this session is (Hermes names a run's session cron_<job>_<when>)."""
-    match = _CRON_SESSION.match(session_id or "")
-    if not match:
+    from . import cron_runs
+
+    job_id = cron_runs.job_of(session_id)  # by its name, or by the run Hermes says this is (Hermes 1.0)
+    if not job_id:
         return ""
     try:
         if reader is None:
             from cron.jobs import get_job as reader
-        record = reader(match.group(1))
+        record = reader(job_id)
     except Exception:  # noqa: BLE001 - an older Hermes, or a job deleted meanwhile
         return ""
     name = record.get("name") if isinstance(record, dict) else None

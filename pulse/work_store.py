@@ -233,6 +233,14 @@ _AT_WORK = "kind = 'workstream' AND status IN ('starting', 'running', 'needs_you
 _RUNNING = f"{_AT_WORK} AND NOT ({_FROM_CALL})"
 
 
+class StartedMeanwhile(Exception):
+    """Another workstream was started since the caller looked for work like its own. ``upto``: ``started_upto`` now."""
+
+    def __init__(self, upto: int) -> None:
+        super().__init__(f"workstreams were started up to {upto}")
+        self.upto = upto
+
+
 @dataclass
 class Work:
     ref: str
@@ -441,17 +449,24 @@ class Store:
 
     # Work
 
+    def started_upto(self) -> int:
+        """The number the next workstream gets. Read before looking for work like a new one, for ``add``'s ``looked_upto``."""
+        return int(self.get_meta("next_W", "1"))
+
     def add(self, kind: str, *, title: str, goal: str = "", coordinator: str = "", requested_by: Optional[dict] = None,
             executor: Optional[dict] = None, reply_to: Optional[dict] = None, ask_id: str = "", cwd: str = "",
             repo: str = "", status: str = "starting", running_limit: Optional[int] = None,
-            session_id: str = "") -> Optional[Work]:
+            session_id: str = "", looked_upto: Optional[int] = None) -> Optional[Work]:
         """A new row under the next ref of its kind, with a fresh idempotency
         key for the session it will start (Hermes answers a repeated create
         under it with the same session; a new start is a new row and key).
         With ``running_limit``, None instead when that many
         workstreams are running already, counted in the same transaction.
         With ``session_id``, the row has it from the start, and a row that
-        already has it answers instead (one row per session)."""
+        already has it answers instead (one row per session).
+        With ``looked_upto``, StartedMeanwhile instead when another
+        workstream was started since: the caller looks again, so the same
+        task handed out twice at once can't start twice (notifier 2048f4a)."""
         if kind not in KINDS:
             raise ValueError(f"unknown kind {kind}")
         if status not in STATUSES:
@@ -465,13 +480,16 @@ class Store:
                                    (session_id,)).fetchone()
                 if kept is not None:
                     return _work(kept)
+            counter = f"next_{letter}"
+            row = con.execute("SELECT value FROM meta WHERE key = ?", (counter,)).fetchone()
+            number = int(row["value"]) if row else 1
+            # Ahead of the limit: a second copy hears of the first, not that the bot is full.
+            if looked_upto is not None and number != looked_upto:
+                raise StartedMeanwhile(number)
             if running_limit is not None:
                 running = con.execute(f"SELECT COUNT(*) AS n FROM work WHERE {_RUNNING}").fetchone()["n"]
                 if running >= running_limit:
                     return None
-            counter = f"next_{letter}"
-            row = con.execute("SELECT value FROM meta WHERE key = ?", (counter,)).fetchone()
-            number = int(row["value"]) if row else 1
             con.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = ?",
                         (counter, str(number + 1), str(number + 1)))
             work = Work(ref=f"{letter}{number}", kind=kind, status=status, title=_clip(title, TITLE_CHARS),

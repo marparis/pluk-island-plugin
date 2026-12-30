@@ -312,6 +312,13 @@ def register(ctx: Any) -> None:
         event_reminders.start_watch(delivery.enqueue)
     except Exception:  # noqa: BLE001 - the notifications do not depend on it
         logger.warning("pluk_notify: the event reminders did not start")
+    # The calls set for later (timed_calls.py): one look at a small file every few seconds, the server rings
+    try:
+        from . import timed_calls
+
+        timed_calls.start_watch(delivery.enqueue)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the timed calls did not start")
     # The agent's few lines on the home screen (widget_note.py): its pluk_widget tool, a quiet push to the phones
     try:
         from . import widget_note
@@ -360,7 +367,9 @@ CALL_SCHEMA: dict[str, Any] = {
         "Use it only when the user asked to be called or rung about what this turn does (\"call me when it is done\"), "
         "or for news they would want at once and that cannot wait for them to look. Never for a routine update. "
         "Finish the work first and end the turn with the result as your reply: the call opens on it. "
-        "Refused when the user has not allowed calls, and when you rang them less than two minutes ago."
+        "Refused when the user has not allowed calls, and when you rang them less than two minutes ago. "
+        "To ring later instead (\"call me at 16:54\", \"call me in 20 minutes\"), give `at` or `in_minutes`: the phone "
+        "then rings at that moment, even long after this turn; say in your reply when you will call."
     ),
     "parameters": {
         "type": "object",
@@ -368,6 +377,14 @@ CALL_SCHEMA: dict[str, Any] = {
             "reason": {
                 "type": "string",
                 "description": "One short sentence: why you call, and the news (for example \"The deploy finished, and two tests failed.\"). Up to 200 characters.",
+            },
+            "at": {
+                "type": "string",
+                "description": "Ring at this time on the user's own clock, within the next 24 hours: \"16:54\". Leave out to ring when this turn ends.",
+            },
+            "in_minutes": {
+                "type": "integer",
+                "description": "Ring in this many minutes (1 to 1440), instead of `at`.",
             },
         },
         "required": ["reason"],
@@ -381,7 +398,8 @@ def _call_handler(args: Any, session_id: Any = None, **_: Any) -> str:
     try:
         if _hooks is None:
             raise RuntimeError("not registered")
-        answer = _hooks.ask_call(session_id, (args or {}).get("reason") if isinstance(args, dict) else None)
+        given = args if isinstance(args, dict) else {}
+        answer = _hooks.ask_call(session_id, given.get("reason"), given.get("at"), given.get("in_minutes"))
     except Exception:  # noqa: BLE001 - a tool must never raise
         logger.warning("pluk_notify: the call tool failed", exc_info=True)
         answer = {"ok": False, "error": "unavailable", "note": "The call could not be set up. Tell the user in your reply instead."}
@@ -437,6 +455,12 @@ def _unload() -> None:
     cron_bot_chat.uninstall()
     cron_received.uninstall()
     work_hooks.unload()
+    try:
+        from . import timed_calls
+
+        timed_calls.stop_watch()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from . import todos
 

@@ -329,7 +329,7 @@ class Hooks:
 
     # ------------------------------------------------------------ Hermes rings the user
 
-    def ask_call(self, session_id: Any, reason: Any) -> dict[str, Any]:
+    def ask_call(self, session_id: Any, reason: Any, at: Any = None, in_minutes: Any = None) -> dict[str, Any]:
         """What the pluk_call_user tool does: it notes the call, which rings when this turn ends, so it opens on the
         finished result (Conduit's rule). Refused when the user did not turn calls on, for a sub-agent, and when
         the last call is too recent."""
@@ -348,6 +348,24 @@ class Hooks:
             return {"ok": False, "error": "calls_off", "note": "The user has not allowed this agent to call. Say it in your reply instead."}
         if store.calls_today(self._clock()) >= CALLS_PER_DAY:
             return {"ok": False, "error": "too_many", "note": f"You rang the user {CALLS_PER_DAY} times today already. Put the news in your reply."}
+        from . import timed_calls
+
+        if at is not None or in_minutes is not None:
+            # a call for later (timed_calls.py): the server rings at that moment, long after this turn
+            due = timed_calls.due_at(at, in_minutes, self._clock(), settings.get("zone") or "")
+            if due is None:
+                return {"ok": False, "error": "bad_time", "note": "Give `at` as the user's clock shows it (\"16:54\") or `in_minutes` (1 to 1440)."}
+            try:
+                timed_calls.keep(store.folder, session, self._profile(), why, self._title(session), due, self._clock())
+            except timed_calls.TimedError as error:
+                return {"ok": False, "error": error.code, "note": error.note}
+            from . import unasked
+
+            hour = unasked._local(due, settings.get("zone") or "").strftime("%H:%M")
+            logger.info("pluk_notify: a call was set for later (session %s)", _short(session))
+            return {"ok": True, "note": f"The user's phone will ring at {hour} (their clock). Tell them so in your reply; this turn does not ring."}
+        if timed_calls.in_last_hour(store, self._clock()) >= timed_calls.CALLS_PER_HOUR:
+            return {"ok": False, "error": "too_many", "note": f"You rang the user {timed_calls.CALLS_PER_HOUR} times within the hour already. Put the news in your reply."}
         last = store.last_call()
         gap = ANSWERED_CALL_GAP_S if last and last.get("answered") else CALL_GAP_S
         wait = gap - (self._clock() - settings["last_call_at"])
@@ -760,8 +778,6 @@ class Hooks:
         try:
             text = response if isinstance(response, str) else ""
             body = events.plain_text(text)
-            if not body or events.is_silent_response(text) or unasked.is_nothing_new(body):
-                return
             job_id = watches.job_of(session_id)
             if not job_id:
                 return
@@ -770,6 +786,13 @@ class Hooks:
             job = jobs.get_job(job_id) or {}
             deliver = job.get("deliver")
             if not (isinstance(deliver, str) and any(part.strip().lower() == "inbox" for part in deliver.split(","))):
+                # a task that sends elsewhere (the Brief, Telegram, nowhere): its result has its own place, and its
+                # run is named so the apps leave it out of Sessions as well (the user's word, 29/12)
+                received.add_quiet(session_id, folder=self._store().folder)
+                return
+            if not body or events.is_silent_response(text) or unasked.is_nothing_new(body):
+                # nothing to read: not in « Reçus », but named, so the apps leave its session out of Sessions too
+                received.add_quiet(session_id, folder=self._store().folder)
                 return
             received.add(self._profile(), session_id, job_id, job.get("name"), body, folder=self._store().folder)
         except Exception:  # noqa: BLE001 - the reply goes out whatever this does
