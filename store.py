@@ -473,7 +473,10 @@ class Store:
                 # the scheduled jobs that are watches (watches.py), and the agents not allowed to ring
                 "watches": _job_ids(value.get("watches")),
                 "calls_off": [p for p in value.get("calls_off") if isinstance(p, str) and events.profile_name(p) == p][:50]
-                if isinstance(value.get("calls_off"), list) else []}
+                if isinstance(value.get("calls_off"), list) else [],
+                # the agents that do not follow their missions by themselves (missions.py; every agent does at first)
+                "follow_off": [p for p in value.get("follow_off") if isinstance(p, str) and events.profile_name(p) == p][:50]
+                if isinstance(value.get("follow_off"), list) else []}
 
     def cron_act(self) -> set[str]:
         """The scheduled jobs delivered to a Bot Chat that the bot acts on (a turn); any other just shows its report
@@ -504,6 +507,12 @@ class Store:
         if not isinstance(profiles, list) or any(not isinstance(p, str) or events.profile_name(p) != p for p in profiles):
             raise StoreError("bad_profiles", "`calls_off` is a list of agents' profiles.")
         self._write_settings(calls_off=sorted(set(profiles))[:50])
+
+    def set_follow_off(self, profiles: Any) -> None:
+        """The agents that do not follow their missions by themselves (missions.py)."""
+        if not isinstance(profiles, list) or any(not isinstance(p, str) or events.profile_name(p) != p for p in profiles):
+            raise StoreError("bad_profiles", "`follow_off` is a list of agents' profiles.")
+        self._write_settings(follow_off=sorted(set(profiles))[:50])
 
     def set_telegram(self, keys: Any) -> dict[str, Any]:
         """Keeps the user's Telegram application keys, so each of their devices gets them without typing or scanning."""

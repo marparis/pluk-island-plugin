@@ -196,8 +196,27 @@ def _way_settings(tool: Any, home: Any) -> Dict[str, Any]:
             "max_running": store.max_running() if store is not None else tool.work_store.DEFAULT_MAX_RUNNING}
 
 
+def _followed(name: str, answer: Dict[str, Any]) -> Dict[str, Any]:
+    """With whether this bot follows its missions by itself (missions.py): on for every bot until turned off here."""
+    from .store import Store
+
+    return {**answer, "follow": (name or "default") not in Store().settings()["follow_off"]}
+
+
+def _set_follow(name: str, on: Any) -> None:
+    from .store import Store
+
+    if not isinstance(on, bool):
+        raise HTTPException(status_code=400, detail="`follow` must be true or false", headers=NO_STORE)
+    store, name = Store(), name or "default"
+    off = set(store.settings()["follow_off"]) - {name}
+    store.set_follow_off(sorted(off if on else off | {name}))
+
+
 def _save_way(tool: Any, home: Any, body: Dict[str, Any]) -> Dict[str, Any]:
     way = _way()
+    if not body:
+        return _way_settings(tool, home)
     try:
         way.save(home, body)
     except way.WayError as exc:
@@ -208,13 +227,15 @@ def _save_way(tool: Any, home: Any, body: Dict[str, Any]) -> Dict[str, Any]:
 @router.get("/workstreams/capacity")
 async def get_workstreams_capacity(response: Response, profile: Optional[str] = None) -> Any:
     response.headers["Cache-Control"] = "no-store"
-    return await _route("read", _profile(profile), _capacity)
+    name = _profile(profile)
+    return await _route("read", name, lambda tool, home: _followed(name, _capacity(tool, home)))
 
 
 @router.get("/workstreams/way")
 async def get_workstreams_way(response: Response, profile: Optional[str] = None) -> Any:
     response.headers["Cache-Control"] = "no-store"
-    return await _route("read", _profile(profile), _way_settings)
+    name = _profile(profile)
+    return await _route("read", name, lambda tool, home: _followed(name, _way_settings(tool, home)))
 
 
 @router.post("/workstreams/way")
@@ -222,7 +243,9 @@ async def post_workstreams_way(request: Request, response: Response, profile: Op
     response.headers["Cache-Control"] = "no-store"
     name = _profile(profile)
     body = await _body(request)
-    return await _route("act", name, lambda tool, home: _save_way(tool, home, body))
+    if "follow" in body:
+        await asyncio.to_thread(_set_follow, name, body.pop("follow"))
+    return await _route("act", name, lambda tool, home: _followed(name, _save_way(tool, home, body)))
 
 
 @router.get("/workstreams/settings")

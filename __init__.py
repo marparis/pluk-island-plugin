@@ -305,6 +305,20 @@ def register(ctx: Any) -> None:
         goals.register(ctx)
     except Exception:  # noqa: BLE001 - the notifications do not depend on it
         logger.warning("pluk_notify: the goals tool was not registered")
+    # Missions (missions.py): an agent comes back by itself to check its work and finish it
+    try:
+        from . import missions
+
+        mission_hooks = _hooks
+
+        def _followed_elsewhere(session_id: str, turn_id: Any) -> bool:
+            if mission_hooks._is_child(session_id) or mission_hooks._pulse_turn(session_id, turn_id):
+                return True
+            return work_on and (work_hooks._in_fork() or work_hooks.gate.is_workstream(session_id))
+
+        missions.register(ctx, _followed_elsewhere)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the missions' follow-up did not start", exc_info=True)
     # A reminder before each calendar event, sent by the server (event_reminders.py): it reads nothing until turned on
     try:
         from . import event_reminders
@@ -459,6 +473,9 @@ def _unload() -> None:
         from . import timed_calls
 
         timed_calls.stop_watch()
+        from . import missions
+
+        missions.stop_watch()
     except Exception:  # noqa: BLE001
         pass
     try:

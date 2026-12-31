@@ -20,7 +20,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from . import events, handoffs, received, unasked, watches, goals
+from . import events, handoffs, missions, received, unasked, watches, goals
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -244,7 +244,7 @@ class Hooks:
         self.progress_only.tool_started(session_id, tool)
         if tool != "clarify":
             # Pulse's own turn looks things up out of sight: no "at work" on the phone
-            if not self._pulse_turn(session_id, kwargs.get("turn_id")):
+            if not self._pulse_turn(session_id, kwargs.get("turn_id")) and not missions.is_check(session_id, kwargs.get("turn_id")):
                 self._at_work(session_id, tool)
             return None
         questions = events.normalize_questions(kwargs.get("args"))
@@ -283,7 +283,7 @@ class Hooks:
         platform = _text(kwargs.get("platform"))
         turn_id = _text(kwargs.get("turn_id"))
         if (not session_id or self._is_child(session_id) or platform in LOCAL_PLATFORMS or self._automation(platform)
-                or self._pulse_turn(session_id, turn_id)):
+                or self._pulse_turn(session_id, turn_id) or missions.is_check(session_id, turn_id)):
             return
         delay = failed_delay(kwargs)
         reason = failure_words(kwargs)
@@ -745,7 +745,7 @@ class Hooks:
             events.REPLY, identifier=events.event_id("response", turn_id or uuid.uuid4().hex, session_id), profile=self._profile(),
             session_id=session_id, platform=platform, title=title or self._title(session_id), body=body, chat=chat, thread=thread,
             place="" if pulse else self._where(session_id), root=self._root(session_id),
-            unasked=pulse or scheduled, urgent=scheduled and unasked.is_urgent(body),
+            unasked=pulse or scheduled or self._check_at_night(session_id, turn_id), urgent=scheduled and unasked.is_urgent(body),
         )
         if not turn_id:
             self._enqueue(ready)
@@ -764,6 +764,16 @@ class Hooks:
         for old_ready, old_timer in overflow:
             _cancel(old_timer)
             self._enqueue(old_ready)
+
+    def _check_at_night(self, session_id: str, turn_id: Any) -> bool:
+        """A mission's own check that ends in the user's quiet hours comes hushed; the user did not just ask for it."""
+        if not missions.is_check(session_id, turn_id):
+            return False
+        try:
+            settings = self._store().settings()
+            return unasked.in_quiet(settings["quiet"], self._clock(), settings["zone"])
+        except Exception:  # noqa: BLE001 - it rings as any reply
+            return False
 
     def _inbox_pushes(self) -> bool:
         try:
@@ -896,7 +906,8 @@ class Hooks:
             return
         self._forget_call(session_id)  # a turn that failed or was stopped rings nobody
         self._settle((session_id, turn_id), send=False)
-        if kwargs.get("interrupted") or not turn_id or platform in LOCAL_PLATFORMS or self._automation(platform):
+        if kwargs.get("interrupted") or not turn_id or platform in LOCAL_PLATFORMS or self._automation(platform) or missions.is_check(session_id, turn_id):
+            # (a failed check of a mission is made again by itself)
             self._work_over(session_id, told_otherwise=False)
             return  # stopped by the user, a chat closing, or nobody to tell
         self._work_over(session_id, told_otherwise=True)

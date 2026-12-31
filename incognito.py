@@ -20,7 +20,7 @@ from typing import Any, Optional
 KEEPING = frozenset({
     "memory", "skill_manage", "cronjob_manage",
     # PLUK's own: the user's task list, goals and home-screen widgets last
-    "pluk_todo", "pluk_goal", "pluk_widget",
+    "pluk_todo", "pluk_goal", "pluk_widget", "pluk_mission",
     # memory providers that ship with Hermes
     "brv_curate", "retaindb_remember", "retaindb_upload_file", "retaindb_ingest_file",
 })

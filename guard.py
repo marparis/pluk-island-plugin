@@ -325,6 +325,10 @@ class Guard:
                 while len(self._locked) > MAX_SESSIONS:
                     del self._locked[next(iter(self._locked))]
 
+    def is_locked(self, session_id: Any) -> bool:
+        with self._lock:
+            return session_id in self._locked or self._key(session_id) in self._locked
+
     def held_by_lock(self, session_id: Any, tool_name: Any, args: Any, conversation_id: Any = None) -> Optional[dict]:
         """A block for a call that acts in a turn asked from a locked phone. Not tied to the guard's own switch."""
         from . import locked_calls
@@ -389,6 +393,12 @@ class Guard:
 
 guard = Guard()
 
+
+def asked_locked(session_id: Any) -> bool:
+    """Whether this chat's last message came from a locked phone (missions.py opens nothing for it)."""
+    return guard.is_locked(session_id)
+
+
 # When the guard's own check failed: the call is refused rather than let through unchecked.
 UNCHECKED_MESSAGE = ("PLUK's guard couldn't check this tool call just now, so it was not run. Try again in a moment; if "
                      "it keeps failing, tell the user.")
@@ -441,6 +451,12 @@ def register(ctx: Any) -> None:
     def pre_llm_call(**kwargs: Any) -> None:
         try:
             guard.turn_from(kwargs.get("session_id"), kwargs.get("platform"), kwargs.get("parent_session_id"))
+            from . import missions
+
+            # PLUK waking the agent for a mission is not the user speaking: it allows nothing, and what a locked phone's
+            # message held stays held
+            if missions.is_prompt(kwargs.get("user_message")):
+                return None
             guard.user_said(kwargs.get("session_id"), kwargs.get("user_message"))
         except Exception:  # noqa: BLE001
             pass

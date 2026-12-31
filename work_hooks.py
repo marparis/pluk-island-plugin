@@ -67,6 +67,13 @@ class Gate:
             logger.warning("pluk_notify: couldn't record a workstream's turn", exc_info=True)
             return False
 
+    def is_workstream(self, session_id: str) -> bool:
+        """Whether this chat is a workstream's (missions.py leaves it to its own coordinator)."""
+        try:
+            return _work is not None and bool(_work.is_workstream(session_id))
+        except Exception:  # noqa: BLE001
+            return False
+
     def turn_finished(self, session_id: str, kwargs: dict[str, Any]) -> bool:
         """Settles a workstream's turn (its reply, or failed) and tells its Bot Chat; True for a workstream's,
         which sends no push of its own."""

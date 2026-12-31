@@ -105,7 +105,7 @@ SHARED_BROWSER = frozenset({"desktop_preview", "drive_preview", "annotate_previe
 # tools, its memory, Tool Search's bridge (checked by what it calls), what
 # shows or asks (C.4) and the browser it shares with the user. Strict, "Only
 # Coordinates", allows only these.
-STRICT = frozenset({*TOOLS, *WORKER_TOOLS, "memory", *BRIDGE}) | SHOWS_OR_ASKS | SHARED_BROWSER
+STRICT = frozenset({*TOOLS, *WORKER_TOOLS, "memory", "pluk_mission", *BRIDGE}) | SHOWS_OR_ASKS | SHARED_BROWSER
 # What Hermes' review after a turn runs in its fork of the chat (its
 # dispatch whitelist, agent.background_review): reading and keeping the bot's
 # skills. Refused there, each review of a Bot Chat turn spent its tokens on
