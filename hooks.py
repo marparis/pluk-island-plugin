@@ -14,6 +14,7 @@ raises and never waits for the network.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
 import time
@@ -125,6 +126,7 @@ class Hooks:
         self._secrets: dict[tuple[str, str], float] = {}  # (session, what is asked) -> when it was told
         self._progress: dict[str, float] = {}  # session id -> when "at work" was last told
         self._since: dict[str, float] = {}  # session id -> when its turn was first told "at work"
+        self._whose: dict[str, tuple[str, str]] = {}  # session id -> (profile, title) of the turn told "at work"
         self._asking: dict[str, tuple[str, str, str]] = {}  # session id -> (what it waits for, its words, request id)
         self._ready: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {}
         self._failing: dict[str, Any] = {}  # session id -> the timer of a failed model call, until a sign of life
@@ -135,7 +137,8 @@ class Hooks:
 
     @staticmethod
     def _timer(delay: float, work: Callable[[], None]) -> Any:
-        timer = threading.Timer(delay, work)
+        # in the turn's own context: Hermes' one gateway serves every profile, and a bare thread is always the first one
+        timer = threading.Timer(delay, contextvars.copy_context().run, args=(work,))
         timer.daemon = True
         timer.start()
         return timer
@@ -426,6 +429,12 @@ class Hooks:
         platform = self._ambient_platform()
         if platform in LOCAL_PLATFORMS or self._automation(platform) or self._scheduled(platform):
             return
+        whose = (self._profile(), self._title(session_id))
+        with self._lock:
+            self._whose.pop(session_id, None)
+            self._whose[session_id] = whose
+            while len(self._whose) > 500:
+                del self._whose[next(iter(self._whose))]
         self._tell_at_work(session_id, tool, platform, now)
         self._beat(session_id, tool, platform)
 
@@ -434,10 +443,14 @@ class Hooks:
             plan = self._plans.get(session_id)
             since = self._since.get(session_id, now)
             asking = self._asking.get(session_id)
+            whose = self._whose.get(session_id)
+        # Always the turn's own agent, whichever thread tells it (the heartbeat, a wait that ends): the phone files the
+        # line under its agent, and one filed under another agent is never taken off (the user's phone, 2027-01-01)
+        profile, title = whose or (self._profile(), self._title(session_id))
         self._enqueue(events.build(
             # a wait that begins or ends in the same second as the last news is news of its own
             events.PROGRESS, identifier=events.event_id("progress", session_id, int(now), asking[2] if asking else ""),
-            profile=self._profile(), session_id=session_id, platform=platform, title=self._title(session_id), tool=tool,
+            profile=profile, session_id=session_id, platform=platform, title=title, tool=tool,
             step=plan, since=int(since), asks=asking[0] if asking else "", body=asking[1] if asking else "",
         ))
 
@@ -485,9 +498,11 @@ class Hooks:
             self._since.pop(session_id, None)
             self._asking.pop(session_id, None)
             self._plans.pop(session_id, None)
+            whose = self._whose.pop(session_id, None)
         if was_told and not told_otherwise:
             self._enqueue(events.build(
-                events.ENDED, identifier=events.event_id("ended", session_id, int(self._clock())), profile=self._profile(),
+                events.ENDED, identifier=events.event_id("ended", session_id, int(self._clock())),
+                profile=whose[0] if whose else self._profile(),
                 session_id=session_id,
             ))
 

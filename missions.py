@@ -45,6 +45,7 @@ MAX_CHECKS = 30          # per mission
 MAX_AGE_S = 7 * 86400
 DAY_CHECKS = 80          # per agent and day
 MAX_MINUTES = 24 * 60
+FIRST_MAX = 10           # the first look, whatever the agent asked (the user never has to name a moment); then its own pace
 LEASE_S = 45 * 60        # a check whose turn never ended (a restart) is made again after this
 BUSY_S = 120             # the chat is working: look again a little later, not counted
 REFUSED_S = 60
@@ -63,7 +64,7 @@ NOT_CHATS = frozenset({"cli", "cron", "tool", "oneshot", "kanban"})
 # "I'll come back to you", said in a reply. Only the agent's own promise about later, never an offer or a condition.
 _PROMISE = re.compile(
     r"\bje (?:te|vous) (?:tiens|tiendrai) (?:au courant|inform)"
-    r"|\bje (?:reviens|reviendrai) (?:vers (?:toi|vous)|v[ée]rifier|dans\b)"
+    r"|\bje (?:reviens|reviendrai) (?:vers (?:toi|vous)|v[ée]rifier|dans\b|(?:te|vous) |avec\b|d[èe]s\b|quand\b|une fois\b)"
     r"|\bje (?:te|vous) (?:pr[ée]viens|pr[ée]viendrai|(?:re)?dis|dirai|donnerai|[ée]cris|[ée]crirai) (?:quand|d[èe]s|une fois)"
     r"|\bje (?:v[ée]rifie|v[ée]rifierai|regarde|regarderai|relance|relancerai|surveille) (?:[^.\n?]{0,40}\b)?(?:dans \d|plus tard|quand|d[èe]s que|tout [àa] l'heure)"
     r"|\bi(?:'ll| will) (?:check back|follow up|get back to you|keep you (?:posted|updated)|let you know (?:when|once|as soon)|report back)",
@@ -74,8 +75,9 @@ DESCRIPTION = (
     "Follow a mission to its end without the user having to ask about it. Whenever the user gives you work that is not "
     "fully finished and checked when your turn ends (something runs in the background, another agent must answer, a result "
     "comes later, steps are left), call this before ending the turn: action `start` with `goal`, `done_when` (what must be "
-    "true, checkable) and `check_in_minutes` (when a look is worth it: 2 for a short command, 30 for a long job). PLUK wakes "
-    "you in this same chat at that moment. Then: look at the real state, never trust memory; do what is left; and end with "
+    "true, checkable) and `check_in_minutes` (when a look is worth it: 2 for a short command, 30 for a long job; the moment "
+    "the user named, when they named one). PLUK wakes you in this same chat at that moment, and sooner when "
+    "the commands you left running have ended. Then: look at the real state, never trust memory; do what is left; and end with "
     "`done` (with `proof`: what you checked and what it showed), `later` (`check_in_minutes`, `note`), or `blocked` "
     "(`need`: what only the user can give). `stop` when the user drops it; `list` shows what is open here. If work you gave "
     "another agent has not moved, ask that agent again or do it yourself. Not for a repeating job (use a scheduled job), "
@@ -269,6 +271,7 @@ def take_due(folder: Path, now: float, off: set[str], day: str, busy: Callable[[
     """The missions to look at now, each taken once (two Hermes processes check once) and leased while its turn runs."""
     if not (folder / FILE).exists():
         return []
+    _wake_ended(folder, now)
     ready = [m for m in _read(folder)["open"] if m.get("due") and float(m["due"]) <= now or _expired(m, now)]
     if not ready:
         return []
@@ -298,6 +301,47 @@ def take_due(folder: Path, now: float, off: set[str], day: str, busy: Callable[[
         return taken
 
     return _change(folder, change)
+
+
+def _ended(process: str) -> bool:
+    """Whether a command an agent left running is over. One this process does not know is left to the clock."""
+    try:
+        from tools.process_registry import process_registry
+
+        found = process_registry.get(process)
+        return found is not None and getattr(found, "exited", False) is True
+    except Exception:  # noqa: BLE001 - an older Hermes: the clock alone wakes the agent
+        return False
+
+
+def _wake_ended(folder: Path, now: float) -> None:
+    """Something an agent left running is over: its mission is looked at now, without waiting for its hour."""
+    over = {p for m in _read(folder)["open"] if m.get("due") for p in (m.get("waits") or []) if _ended(str(p))}
+    if not over:
+        return
+
+    def change(table: dict[str, Any]) -> None:
+        for m in table["open"]:
+            waits = m.get("waits") or []
+            if m.get("due") and over.intersection(waits):
+                m["waits"] = [p for p in waits if p not in over]
+                m["due"] = min(float(m["due"]), now)
+
+    _change(folder, change)
+
+
+def _keep_waits(turn: dict[str, Any]) -> None:
+    """The commands still running at the end of a turn, kept with what this chat follows."""
+    left = sorted(name[len("process:"):] for name in turn["running"] if name.startswith("process:") and name != "process:")
+    if not left or not open_in(turn["chat"], turn["profile"]):
+        return
+
+    def change(table: dict[str, Any]) -> None:
+        for m in table["open"]:
+            if m.get("profile") == turn["profile"] and m.get("chat") == turn["chat"] and not m.get("blocked"):
+                m["waits"] = sorted({*(m.get("waits") or []), *left})[-20:]
+
+    _change(None, change)
 
 
 def _expired(m: dict[str, Any], now: float) -> bool:
@@ -543,12 +587,19 @@ def on_session_end(**kwargs: Any) -> None:
 
 
 def _turn_ends(kwargs: dict[str, Any]) -> None:
-    from . import events, guard
-
-    session_id = str(kwargs.get("session_id") or "")
     turn = _turn_of(kwargs)
     if turn is None:
         return
+    try:
+        _settle_turn(turn, kwargs)
+    finally:
+        _keep_waits(turn)
+
+
+def _settle_turn(turn: dict[str, Any], kwargs: dict[str, Any]) -> None:
+    from . import events, guard
+
+    session_id = str(kwargs.get("session_id") or "")
     with _lock:
         for key in [k for k, t in _turns.items() if t is turn]:
             del _turns[key]
@@ -615,7 +666,10 @@ def handle(args: Any, session_id: Any, turn_id: Any = None) -> dict[str, Any]:
     if action == "list":
         return {"ok": True, "missions": [{k: m.get(k) for k in ("id", "goal", "done_when", "note", "blocked", "checks")} for m in followed]}
     if action == "start":
-        minutes = _minutes(args.get("check_in_minutes")) or pace(0)
+        # The user never has to name a moment: an agent that asks for a far one (30 minutes for a 15 minute wait, on
+        # 2027-01-01) is still woken soon, and then says when to look again. A moment they did name is the latest.
+        named = None if turn["check"] else said_when(turn["words"])
+        minutes = min(_minutes(args.get("check_in_minutes")) or named or pace(0), named or FIRST_MAX)
         m = start(profile, session, chat, args.get("goal"), args.get("done_when"), minutes, args.get("note"),
                   asked="" if turn["check"] else turn["words"])
         turn["touched"] = True
