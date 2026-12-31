@@ -53,6 +53,7 @@ MAX_REFUSED = 30
 STOPPED_S = 30 * 60      # the user pressed Stop during a check: leave them alone for a while
 PAST = 30
 PACE_MIN = (5, 10, 15, 30, 30, 60)
+WAIT_MIN = (10, 60, 6 * 60, 24 * 60)  # what waits for the user is looked at too: they often do it without saying so
 GOAL_CHARS = 1500
 LINE_CHARS = 400
 
@@ -79,7 +80,8 @@ DESCRIPTION = (
     "the user named, when they named one). PLUK wakes you in this same chat at that moment, and sooner when "
     "the commands you left running have ended. Then: look at the real state, never trust memory; do what is left; and end with "
     "`done` (with `proof`: what you checked and what it showed), `later` (`check_in_minutes`, `note`), or `blocked` "
-    "(`need`: what only the user can give). `stop` when the user drops it; `list` shows what is open here. If work you gave "
+    "(`need`: what only the user can give: an answer, a code, a choice). What you can see for yourself (a restart, a file, "
+    "a page, a delivery) is `later`, even when the user is the one doing it: never wait for them to tell you. `stop` when the user drops it; `list` shows what is open here. If work you gave "
     "another agent has not moved, ask that agent again or do it yourself. Not for a repeating job (use a scheduled job), "
     "nor for work finished in this turn. Never ask the user to run /goal, /loop or a cron for this, and never ask them "
     "whether to follow up: just do it."
@@ -226,9 +228,11 @@ def settle(ident: Any, action: str, *, minutes: Optional[int] = None, words: str
             if action in ("done", "stop", "gave_up"):
                 _close(table, m, action, words, stamp)
             elif action == "blocked":
-                m.update(blocked=words, due=None)
+                waited = int(m.get("waited") or 0)
+                m.update(blocked=words or m.get("blocked") or "", waited=waited + 1, due=stamp + 60 * WAIT_MIN[min(waited, len(WAIT_MIN) - 1)])
             else:
                 m.pop("blocked", None)
+                m.pop("waited", None)
                 m.update(due=stamp + 60 * (minutes or pace(int(m.get("checks") or 0))), **({"note": words} if words else {}))
             return m
         raise MissionError("no such open mission")
@@ -247,6 +251,10 @@ def prompt(m: dict[str, Any], last: bool) -> str:
         lines.append("Finie quand : " + str(m["done_when"]))
     if m.get("note"):
         lines.append("Où tu en étais : " + str(m["note"]))
+    if m.get("blocked"):
+        lines.append("Tu attendais de l'utilisateur : " + str(m["blocked"]) + ". Il l'a peut-être fait sans te le dire : regarde "
+                     "toi-même. Si c'est fait, continue et finis. Sinon, garde la mission en blocked et réponds exactement "
+                     "[SILENT] : ne le lui redemande pas.")
     lines.append(
         "1) Regarde l'état réel maintenant (processus, fichiers, réponse de l'autre agent, résultat), pas ta mémoire. "
         "2) S'il reste quelque chose que tu peux faire dans le cadre de cette mission, fais-le ; si un autre agent n'a pas "
@@ -272,7 +280,8 @@ def take_due(folder: Path, now: float, off: set[str], day: str, busy: Callable[[
     if not (folder / FILE).exists():
         return []
     _wake_ended(folder, now)
-    ready = [m for m in _read(folder)["open"] if m.get("due") and float(m["due"]) <= now or _expired(m, now)]
+    # one left waiting for the user by a version before 0.16.2 has no hour: it is looked at now
+    ready = [m for m in _read(folder)["open"] if (m.get("due") or m.get("blocked")) and float(m.get("due") or 0) <= now or _expired(m, now)]
     if not ready:
         return []
 
@@ -284,7 +293,7 @@ def take_due(folder: Path, now: float, off: set[str], day: str, busy: Callable[[
             if _expired(m, now):
                 _close(table, m, "gave_up", _line(m.get("blocked")), now)  # it waited for the user a whole week
                 continue
-            if not m.get("due") or float(m["due"]) > now:
+            if not (m.get("due") or m.get("blocked")) or float(m.get("due") or 0) > now:
                 continue
             profile = str(m.get("profile") or "default")
             if profile in off:
@@ -345,7 +354,7 @@ def _keep_waits(turn: dict[str, Any]) -> None:
 
 
 def _expired(m: dict[str, Any], now: float) -> bool:
-    return bool(m.get("blocked")) and not m.get("due") and now - float(m.get("created") or now) >= MAX_AGE_S
+    return bool(m.get("blocked")) and now - float(m.get("created") or now) >= MAX_AGE_S
 
 
 def refused(folder: Path, ident: str, now: float) -> bool:
@@ -636,6 +645,8 @@ def _check_ended(turn: dict[str, Any], session_id: str, stopped: bool, failed: b
         return
     elif stopped:
         settle(ident, "later", minutes=STOPPED_S // 60, session_id=session_id)
+    elif m.get("blocked") and (failed or silent):  # still waiting for the user
+        settle(ident, "blocked", session_id=session_id)
     elif failed or silent or left is not None:
         settle(ident, "later", minutes=None if failed or left is None else left[0] if left[0] > 5 else None, session_id=session_id)
     else:
