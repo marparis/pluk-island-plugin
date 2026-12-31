@@ -696,6 +696,10 @@ def handle(args: Any, session_id: Any, turn_id: Any = None) -> dict[str, Any]:
     if action == "blocked" and not words:
         raise MissionError("say in `need` what you need from the user, and ask them in your reply")
     minutes = _minutes(args.get("check_in_minutes"))
+    if action == "later" and not turn["check"]:
+        # still the user's own turn: no look was made yet, so a far moment waits for the first one, as in `start`
+        named = said_when(turn["words"])
+        minutes = min(minutes or named or pace(0), named or FIRST_MAX)
     settle(ident, action, minutes=minutes, words=words, session_id=session, profile=profile)
     turn["touched"] = True
     return {"ok": True, "id": ident}
