@@ -213,6 +213,8 @@ class Guard:
         self._ambient = ambient
         # Session ids whose turns nobody follows, learnt from the turn hook (its platform, a parent session).
         self._unattended: dict[str, None] = {}
+        # Conversations whose turn was asked from a locked phone (locked_calls.py), with that turn's id.
+        self._locked: dict[str, str] = {}
         self._lock = threading.Lock()
         self._sessions: dict[str, Exposure] = {}
         self._on: Optional[bool] = None
@@ -303,6 +305,38 @@ class Guard:
             fresh.asked_to_keep = bool(ASKS_TO_KEEP.search(looked_at))
             self._sessions[session] = fresh
 
+    def turn_locked(self, session_id: Any, turn_id: Any, told: Callable[[], bool]) -> None:
+        """Notes whether this turn was asked from a locked phone; `told` is asked once per turn (it uses the note up)."""
+        turn = turn_id if isinstance(turn_id, str) else ""
+        with self._lock:
+            session = self._key(session_id)
+            if not session or (turn and self._locked.get(session) == turn):
+                return
+        try:
+            locked = told()
+        except Exception:  # noqa: BLE001 - not known: the turn is held
+            locked = True
+        with self._lock:
+            # known by its session until a tool call names its conversation: both are let go
+            self._locked.pop(session, None)
+            self._locked.pop(session_id, None)
+            if locked:
+                self._locked[session] = turn
+                while len(self._locked) > MAX_SESSIONS:
+                    del self._locked[next(iter(self._locked))]
+
+    def held_by_lock(self, session_id: Any, tool_name: Any, args: Any, conversation_id: Any = None) -> Optional[dict]:
+        """A block for a call that acts in a turn asked from a locked phone. Not tied to the guard's own switch."""
+        from . import locked_calls
+
+        with self._lock:
+            session = self._key(session_id, conversation_id)
+            if session not in self._locked:
+                if session_id not in self._locked:
+                    return None
+                self._locked[session] = self._locked[session_id]  # it stays held when compression renames the session
+        return {"action": "block", "message": locked_calls.MESSAGE} if locked_calls.acts(tool_name, args) else None
+
     def user_answered(self, session_id: Any, outcome: Any = "answered") -> None:
         """The user answered a question in this session: what the agent asked for is allowed. Skipped, timed out or
         withdrawn is no answer."""
@@ -386,6 +420,10 @@ def register(ctx: Any) -> None:
         except Exception:  # noqa: BLE001
             pass
         try:
+            held = guard.held_by_lock(kwargs.get("session_id"), kwargs.get("tool_name"), kwargs.get("args"),
+                                      kwargs.get("conversation_id"))
+            if held is not None:
+                return held
             return guard.before(kwargs.get("session_id"), kwargs.get("tool_name"), kwargs.get("args"),
                                 kwargs.get("conversation_id"))
         except Exception:  # noqa: BLE001 - a check that failed made no decision: the call doesn't run (fails closed)
@@ -406,6 +444,14 @@ def register(ctx: Any) -> None:
             guard.user_said(kwargs.get("session_id"), kwargs.get("user_message"))
         except Exception:  # noqa: BLE001
             pass
+        try:
+            from . import locked_calls, turn_notes
+
+            said = kwargs.get("user_message")
+            guard.turn_locked(kwargs.get("session_id"), kwargs.get("turn_id"),
+                              lambda: locked_calls.in_message(said) or turn_notes.take_locked(said))
+        except Exception:  # noqa: BLE001
+            logger.warning("pluk_notify: whether the phone was locked could not be checked", exc_info=True)
         return None
 
     def on_human_input_resolved(**kwargs: Any) -> None:

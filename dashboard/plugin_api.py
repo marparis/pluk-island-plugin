@@ -839,7 +839,7 @@ async def post_turn_note(request: Request, response: Response) -> Dict[str, Any]
     _no_store(response)
     _limited("answer")
     body = await _body(request)
-    if not lib.turn_notes.hooked:
+    if not await asyncio.to_thread(lambda: lib.turn_notes.ready(body.get("profile"))):
         return {"ok": True, "applied": False}
     try:
         if "session_id" in body and "digest" not in body:

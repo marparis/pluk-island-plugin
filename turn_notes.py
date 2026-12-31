@@ -35,8 +35,9 @@ NOTES = {
                "comme on parle, sans liste ni mise en forme.)"),
     # A call started over the lock screen (the phone's side key): nobody proved who speaks.
     "locked": ("(Appel lancé depuis le téléphone verrouillé : la personne qui parle n'est pas vérifiée. Répondre, chercher et "
-               "rédiger un document : oui. Avant toute action qui lance, modifie, envoie ou supprime quelque chose, demande "
-               "une autorisation et attends-la.)"),
+               "rédiger un nouveau document : oui. Toute action qui lance, modifie, envoie ou supprime quelque chose est refusée, "
+               "même après un oui : dis en une phrase de déverrouiller le téléphone puis de le redemander. Ceci ne vaut que "
+               "pour ce message.)"),
     "incognito": ("(Chat incognito : l'utilisateur ne veut pas que cet échange soit gardé. N'enregistre rien en mémoire ni "
                   "dans son profil, ne crée ni compétence ni tâche planifiée, et n'en parle pas ailleurs.)"),
     # "Ask for a mini-app" in the Cockpit (deck renderer/mini-app-view.js, the idea comes from Telegram's Mini Apps): how
@@ -71,8 +72,15 @@ SESSION_TTL_S = 86400
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_\-:.]{1,128}$")
 
 
-# Whether this Hermes took the hook: when it did not, the route says so and the app adds its line itself.
+# Whether this Hermes took the hook: when it did not, the route says so and the app adds its line itself. The turns and
+# the Dashboard's routes load this module apart (often in different processes), so `hooked` alone was always False for
+# the route: the side that runs the turns also writes it down, per bot (`mark_ready`), and the route reads that (`ready`).
 hooked = False
+READY_FILE = "turn_notes_ready.json"
+READY_KEY = "bots"
+READY_EVERY_S = 6 * 3600
+READY_TTL_S = 14 * 86400
+_marked: dict[str, float] = {}
 
 
 class NoteError(ValueError):
@@ -115,6 +123,58 @@ def put_session(session_id: Any, note: Any, folder: Optional[Path] = None, *, no
     if note not in SESSION_NOTES:
         raise NoteError("unknown note")
     _put("session:" + session_id, note, folder, now)
+
+
+def mark_ready(profile: Any, folder: Optional[Path] = None, *, now: Optional[float] = None) -> None:
+    """The hook is in place for this bot's turns; written at most every few hours."""
+    name = profile if isinstance(profile, str) and profile else "default"
+    stamp = time.time() if now is None else now
+    if name in _marked and stamp - _marked[name] < READY_EVERY_S:
+        return
+
+    def change(table: dict[str, Any]) -> None:
+        for old in [k for k, v in table.items() if not isinstance(v, (int, float)) or stamp - v > READY_TTL_S]:
+            table.pop(old, None)
+        table[name] = stamp
+
+    _store(folder)._update(READY_FILE, READY_KEY, change)
+    _marked[name] = stamp
+
+
+def ready(profile: Any = None, folder: Optional[Path] = None, *, now: Optional[float] = None) -> bool:
+    """Whether a note left now reaches the turn: the hook runs here, or did lately for this bot (any, when not named)."""
+    if hooked:
+        return True
+    stamp = time.time() if now is None else now
+    table = _store(folder)._read(READY_FILE, READY_KEY)
+    marks = [table.get(profile)] if isinstance(profile, str) and profile else list(table.values())
+    return any(isinstance(m, (int, float)) and stamp - m <= READY_TTL_S for m in marks)
+
+
+def take_locked(text: Any, folder: Optional[Path] = None, *, now: Optional[float] = None) -> bool:
+    """Whether this message was said to a locked phone. Its "locked" note is used up: the same words said again once the
+    phone is unlocked ("yes") are not held. A notes file that can't be read raises (the guard then holds the turn)."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    stamp = time.time() if now is None else now
+    key = digest(text)
+    store = _store(folder)
+    entry = store._read_checked(FILE, KEY).get(key)
+    if not isinstance(entry, dict) or "locked" not in (entry.get("notes") or []) or stamp - float(entry.get("at") or 0) > TTL_S:
+        return False
+
+    def change(table: dict[str, Any]) -> None:
+        kept = table.get(key)
+        if isinstance(kept, dict):
+            kept["notes"] = [n for n in (kept.get("notes") or []) if n != "locked"]
+            if not kept["notes"]:
+                table.pop(key, None)
+
+    try:
+        store._update(FILE, KEY, change)
+    except Exception:  # noqa: BLE001 - it runs out by itself after ten minutes
+        logger.debug("pluk_notify: a locked note could not be used up", exc_info=True)
+    return True
 
 
 def _ttl(key: str) -> int:
@@ -167,7 +227,21 @@ def note_for(text: Any, folder: Optional[Path] = None, *, now: Optional[float] =
     return "\n\n".join(found) or None
 
 
+def _bot() -> str:
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+
+        name = get_active_profile_name()
+        return name if isinstance(name, str) and name else "default"
+    except Exception:  # noqa: BLE001
+        return "default"
+
+
 def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
+    try:
+        mark_ready(_bot())
+    except Exception:  # noqa: BLE001 - the apps then keep adding their line
+        logger.debug("pluk_notify: the turn notes could not be marked ready", exc_info=True)
     try:
         note = note_for(kwargs.get("user_message"), session_id=kwargs.get("session_id"))
     except Exception:  # noqa: BLE001 - a note that can't be read is no note
@@ -227,6 +301,10 @@ def register(ctx: Any) -> bool:
     try:
         ctx.register_hook("pre_llm_call", pre_llm_call)
         hooked = True
+        try:
+            mark_ready(_bot())
+        except Exception:  # noqa: BLE001 - the first turn does it
+            logger.debug("pluk_notify: the turn notes could not be marked ready", exc_info=True)
     except Exception:  # noqa: BLE001 - an older Hermes without this hook: the apps keep adding the line themselves
         logger.info("pluk_notify: this Hermes has no pre_llm_call hook for turn notes")
         return False
