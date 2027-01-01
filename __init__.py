@@ -319,6 +319,13 @@ def register(ctx: Any) -> None:
         missions.register(ctx, _followed_elsewhere)
     except Exception:  # noqa: BLE001 - the notifications do not depend on it
         logger.warning("pluk_notify: the missions' follow-up did not start", exc_info=True)
+    # The agent on one of the user's PCs (pc_work.py): the one agent the user chose gives it work and gets the result
+    try:
+        from . import pc_work
+
+        pc_work.register(ctx)
+    except Exception:  # noqa: BLE001 - the notifications do not depend on it
+        logger.warning("pluk_notify: the PC agent's tool was not registered", exc_info=True)
     # A reminder before each calendar event, sent by the server (event_reminders.py): it reads nothing until turned on
     try:
         from . import event_reminders

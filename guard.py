@@ -451,11 +451,11 @@ def register(ctx: Any) -> None:
     def pre_llm_call(**kwargs: Any) -> None:
         try:
             guard.turn_from(kwargs.get("session_id"), kwargs.get("platform"), kwargs.get("parent_session_id"))
-            from . import missions
+            from . import missions, pc_work
 
             # PLUK waking the agent for a mission is not the user speaking: it allows nothing, and what a locked phone's
             # message held stays held
-            if missions.is_prompt(kwargs.get("user_message")):
+            if missions.is_prompt(kwargs.get("user_message")) or pc_work.is_prompt(kwargs.get("user_message")):
                 return None
             guard.user_said(kwargs.get("session_id"), kwargs.get("user_message"))
         except Exception:  # noqa: BLE001

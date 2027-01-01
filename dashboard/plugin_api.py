@@ -49,6 +49,8 @@ them. Nothing new listens on the network.
                     Hermes' `inbox.list`, each item with its profile
     POST /received/read  {session_id, read?: true}: one run read or unread; the shape of Hermes' `inbox.read`
     POST /received/remove  {session_id}: one run out of the list (it stays out of the apps' Sessions list)
+    POST /pc-work   a PC's Cockpit is there and takes the work left for its agent: {device, pc, name, from} (pc_work.py)
+    POST /pc-work/result  {device, id, text, failed}: what that agent answers, given to the one who asked
     GET  /todos     the user's task list (todos.py), open items first
     POST /todos     adds one: {text, due?: "YYYY-MM-DD[ HH:MM]", zone?}; an item with a time is reminded by push
     POST /todos/{id}  ticks, unticks, renames or moves one: {done?, text?, due?, zone?}
@@ -117,7 +119,7 @@ def _library() -> Any:
         sys.modules[_PACKAGE] = package
     return types.SimpleNamespace(**{name: importlib.import_module(f"{_PACKAGE}.{name}")
                                     for name in ("store", "received", "delivery", "sealing", "events", "cli", "gemini", "updater",
-                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "dictation_words_api", "timed_calls_api", "reply_threads_api", "board_pins_api", "cards_api", "matrix_push", "matrix_agent", "devices_sync_api")})
+                                                 "artifacts_index", "predict", "side", "pulse_api", "work_api", "pairing", "memory_files", "reply_speed", "voice_modes", "gpt_live", "grok_live", "local_live", "in_use", "cron_bot_chat", "context_baseline", "chat_categories", "chat_tasks", "todos", "calendar_today", "turn_notes", "keep_in_mind", "goals", "watches", "signin_key", "question_forms", "reply_grace", "phone_access", "quick_commands_api", "dictation_words_api", "timed_calls_api", "reply_threads_api", "board_pins_api", "cards_api", "pc_work", "matrix_push", "matrix_agent", "devices_sync_api")})
 
 
 lib = _library()
@@ -748,6 +750,25 @@ async def post_phone_result(ident: str, request: Request, response: Response) ->
 
 def _todo_error(error: Exception) -> HTTPException:
     return HTTPException(status_code=getattr(error, "status", 400), detail=str(error))
+
+
+@router.post("/pc-work")
+async def post_pc_work(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("read")
+    body = await _body(request)
+    try:
+        return {"ok": True, "work": await asyncio.to_thread(lambda: lib.pc_work.ask(body))}
+    except lib.pc_work.PcWorkError as error:
+        raise HTTPException(status_code=400, detail=str(error), headers={"Cache-Control": "no-store"}) from None
+
+
+@router.post("/pc-work/result")
+async def post_pc_work_result(request: Request, response: Response) -> Dict[str, Any]:
+    _no_store(response)
+    _limited("answer")
+    body = await _body(request)
+    return {"ok": await asyncio.to_thread(lambda: lib.pc_work.result(body))}  # false: that work is no longer kept
 
 
 @router.get("/todos")

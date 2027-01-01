@@ -459,6 +459,10 @@ def _turn_starts(kwargs: dict[str, Any]) -> Optional[dict[str, str]]:
     if not _followable(session_id, kwargs.get("platform"), turn_id):
         return None
     words = kwargs.get("user_message") if isinstance(kwargs.get("user_message"), str) else ""
+    from . import pc_work
+
+    if pc_work.is_prompt(words):
+        words = ""  # a PC's result: its words are not the user's, they open no mission
     found = _MARK.match(words)
     profile = _bot()
     if not found and not _on(profile):
@@ -735,6 +739,7 @@ def start_watch() -> None:
     _stop.clear()
 
     def run() -> None:
+        from . import pc_work
         from .pulse import pulse_host
         from .store import Store
 
@@ -743,6 +748,8 @@ def start_watch() -> None:
                 store = Store()
                 if (store.folder / FILE).exists() and pulse_host.available():
                     tick(store.folder, store, pulse_host.send, time.time())
+                if (store.folder / pc_work.FILE).exists() and pulse_host.available():
+                    pc_work.deliver(store.folder, pulse_host.send, time.time())  # what an agent on the user's PC gave back
             except Exception:  # noqa: BLE001 - the next look tries again
                 logger.debug("pluk_notify: the missions' look failed once", exc_info=True)
 
