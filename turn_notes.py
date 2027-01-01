@@ -66,6 +66,17 @@ NOTES = {
                 "ni code, ni image, ni adresse. Enregistre le fichier sur le serveur et donne-le dans ta réponse avec "
                 "MEDIA:/chemin/absolu/nom.explain.json, avec une phrase sur ce qu'il explique.)"),
 }
+# A voice message (the phone's and the Cockpit's: the words Hermes wrote down, with the recording joined as
+# "voice-message-<seconds>s-<when>.ogg" or ".webm"). Nobody leaves this note: the message itself says what it is.
+VOICE_MESSAGE_NOTE = ("(Message vocal, transcrit automatiquement : certains mots, surtout les noms, peuvent être faux. Si un passage "
+                      "est bizarre, comprends-le d'après le contexte ; si le doute change ce que tu vas faire, demande avant d'agir.)")
+_VOICE_MESSAGE = re.compile(r"""^@file:[^\n]{0,1000}?voice-message-\d{1,4}s-\d{6,16}[^/\\\n]{0,40}\.(?:ogg|webm)[`"']?[ \t]*$""", re.MULTILINE)
+
+
+def is_voice_message(text: Any) -> bool:
+    return isinstance(text, str) and "voice-message-" in text and _VOICE_MESSAGE.search(text) is not None
+
+
 # The notes that may be left for a whole session, and for how long.
 SESSION_NOTES = {"incognito"}
 SESSION_TTL_S = 86400
@@ -247,6 +258,7 @@ def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
     except Exception:  # noqa: BLE001 - a note that can't be read is no note
         logger.debug("pluk_notify: a turn note could not be read", exc_info=True)
         note = ""
+    voice = VOICE_MESSAGE_NOTE if is_voice_message(kwargs.get("user_message")) else ""
     try:
         # a scheduled job's turn reads what the user asked to keep in mind (keep_in_mind.py)
         from . import keep_in_mind
@@ -269,7 +281,7 @@ def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
                                              turn_id=kwargs.get("turn_id"))
     except Exception:  # noqa: BLE001
         answers = ""
-    both = "\n\n".join(x for x in (note, kept, places, answers) if x)
+    both = "\n\n".join(x for x in (note, voice, kept, places, answers) if x)
     return {"context": both} if both else None
 
 
