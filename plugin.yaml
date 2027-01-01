@@ -1,6 +1,6 @@
 name: pluk_notify
 manifest_version: 1
-version: 0.17.1
+version: 0.17.2
 description: "Push notifications for the PLUK Island Android app: approvals, questions, replies and failures, sealed end to end and sent through your own Firebase project."
 author: PLUK Island
 kind: standalone
@@ -26,3 +26,16 @@ provides_tools:
   - pluk_call_user
   - pluk_mission
   - pluk_pc_agent
+  - work_list
+  - work_start
+  - work_send
+  - work_stop
+  - work_read
+  - work_close
+  - work_ask
+  - work_reply
+  - work_tell
+  - work_note
+  - work_propose
+  - work_directory
+  - work_progress

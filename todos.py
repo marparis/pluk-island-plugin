@@ -232,7 +232,7 @@ def reminder_event(item: dict[str, Any], now: float | None = None) -> dict[str, 
 # ------------------------------------------------------------ the reminder watch
 
 _watch: threading.Thread | None = None
-_watch_stop = threading.Event()
+_watch_stop = threading.Event()  # the running thread's own: a new thread gets a new one
 
 
 def _tick(enqueue) -> None:
@@ -242,13 +242,13 @@ def _tick(enqueue) -> None:
 
 def start_watch(enqueue) -> None:
     """Every WATCH_S, sends the reminders whose time came. One thread per Hermes process; the lock keeps it to one push."""
-    global _watch
+    global _watch, _watch_stop
     if _watch is not None and _watch.is_alive():
         return
-    _watch_stop.clear()
+    stop = _watch_stop = threading.Event()
 
     def run() -> None:
-        while not _watch_stop.wait(WATCH_S):
+        while not stop.wait(WATCH_S):
             try:
                 _tick(enqueue)
             except Exception:  # noqa: BLE001 - the next tick tries again
@@ -259,7 +259,9 @@ def start_watch(enqueue) -> None:
 
 
 def stop_watch() -> None:
+    global _watch
     _watch_stop.set()
+    _watch = None  # a start that follows at once starts a new one, even while this one ends
 
 
 # ------------------------------------------------------------ the agent's tool

@@ -106,22 +106,22 @@ def tick(enqueue: Callable[[dict[str, Any]], Any], reader: Callable[[str, str], 
 
 
 _watch: Optional[threading.Thread] = None
-_stop = threading.Event()
+_stop = threading.Event()  # the running thread's own: a new thread gets a new one
 
 
 def start_watch(enqueue: Callable[[dict[str, Any]], Any]) -> None:
     """Looks every WATCH_S; reads the calendar only while the user has the reminders on."""
-    global _watch
+    global _watch, _stop
     if _watch is not None and _watch.is_alive():
         return
-    _stop.clear()
+    stop = _stop = threading.Event()
     state: dict[str, Any] = {}
 
     def run() -> None:
         from . import calendar_today, unasked
         from .store import Store
 
-        while not _stop.wait(WATCH_S):
+        while not stop.wait(WATCH_S):
             try:
                 store = Store()
                 tick(enqueue, calendar_today.read, state, store.folder, store.settings(), time.time())
@@ -137,4 +137,6 @@ def start_watch(enqueue: Callable[[dict[str, Any]], Any]) -> None:
 
 
 def stop_watch() -> None:
+    global _watch
     _stop.set()
+    _watch = None  # a start that follows at once starts a new one, even while this one ends

@@ -100,11 +100,12 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import sys
 import threading
 import time
 import types
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocket
 
@@ -1269,14 +1270,29 @@ def _queue_answer(entry: Dict[str, Any], reason: str, choice: str = "deny") -> b
         return False
 
 
+def _own_choice(value: str, choices: Any) -> Optional[str]:
+    """The choice [value] names, as Hermes holds it: it adds " (Recommended)" to the first one, which the notification never showed."""
+    def bare(text: Any) -> str:
+        return re.sub(r"\s*\(recommended\)\s*$", "", str(text), flags=re.IGNORECASE).strip()
+
+    return next((c for c in choices or [] if c == value), None) or next((c for c in choices or [] if bare(c) == bare(value)), None)
+
+
 def answer_here(entry: Dict[str, Any], value: str) -> bool:
-    """Answers the question [entry] names from a notification's button, if it waits in THIS process. Strict: the
-    session has one question waiting, it is the same question, and [value] is one of its own choices (never typed
-    words); anything else is answered in the app. Uses Hermes' own clarify queue (tools/clarify_gateway.py). The idea
-    comes from Redde (goosehouse-llc/redde)."""
-    session_key = entry.get("session_key")
+    """Answers the question [entry] names from a notification's button. Strict: the session has one question waiting,
+    it is the same question, and [value] is one of its own choices (never typed words); anything else is answered in
+    the app. Through Hermes' own clarify queue (tools/clarify_gateway.py) when it waits in this process, else through
+    the session itself (Hermes 1.0, as `_session_answer`). The idea comes from Redde (goosehouse-llc/redde)."""
     questions = entry.get("questions")
-    if not isinstance(session_key, str) or not session_key or not isinstance(questions, list) or len(questions) != 1:
+    if not isinstance(questions, list) or len(questions) != 1:
+        return False
+    asked = str((questions[0] or {}).get("question") or "").strip()
+    return bool(asked) and (_queue_question(entry, asked, value) or _session_question(entry, asked, value))
+
+
+def _queue_question(entry: Dict[str, Any], asked: str, value: str) -> bool:
+    session_key = entry.get("session_key")
+    if not isinstance(session_key, str) or not session_key:
         return False
     try:
         from tools import clarify_gateway
@@ -1284,14 +1300,29 @@ def answer_here(entry: Dict[str, Any], value: str) -> bool:
         return False
     try:
         pending = clarify_gateway.get_pending_for_session(session_key, include_choice_prompts=True)
-        if pending is None or pending.multi_select or not pending.choices:
+        if pending is None or pending.multi_select or str(pending.question or "").strip() != asked:
             return False
-        if str(pending.question or "").strip() != str((questions[0] or {}).get("question") or "").strip():
-            return False
-        if value not in pending.choices:
-            return False
-        return bool(clarify_gateway.resolve_gateway_clarify(pending.clarify_id, value))
+        choice = _own_choice(value, pending.choices)
+        return choice is not None and bool(clarify_gateway.resolve_gateway_clarify(pending.clarify_id, choice))
     except Exception:  # noqa: BLE001
+        return False
+
+
+def _session_question(entry: Dict[str, Any], asked: str, value: str) -> bool:
+    session_id = entry.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        broker = importlib.import_module(f"{_PACKAGE}.pulse.work_broker").Broker(_profile_home(str(entry.get("profile") or "default")))
+        pending = broker.questions(session_id)
+        if len(pending) != 1 or pending[0].get("multi_select") or str(pending[0].get("question") or "").strip() != asked:
+            return False
+        choice = _own_choice(value, pending[0].get("choices"))
+        return choice is not None and bool(broker.answer_question(pending[0], choice))
+    except Exception as error:  # noqa: BLE001 - no session host here, or Hermes did not take it: answered in the app
+        import logging
+
+        logging.getLogger(__name__).info("pluk_notify: a question's session did not take its answer here (%s)", type(error).__name__)
         return False
 
 

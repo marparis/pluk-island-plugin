@@ -728,22 +728,22 @@ def _offered() -> bool:
 
 
 _watch: Optional[threading.Thread] = None
-_stop = threading.Event()
+_stop = threading.Event()  # the running thread's own: a new thread gets a new one
 
 
 def start_watch() -> None:
     """Looks at one small file every WATCH_S, and only in the process that runs the chats."""
-    global _watch
+    global _watch, _stop
     if _watch is not None and _watch.is_alive():
         return
-    _stop.clear()
+    stop = _stop = threading.Event()
 
     def run() -> None:
         from . import pc_work
         from .pulse import pulse_host
         from .store import Store
 
-        while not _stop.wait(WATCH_S):
+        while not stop.wait(WATCH_S):
             try:
                 store = Store()
                 if (store.folder / FILE).exists() and pulse_host.available():
@@ -758,7 +758,9 @@ def start_watch() -> None:
 
 
 def stop_watch() -> None:
+    global _watch
     _stop.set()
+    _watch = None  # a start that follows at once starts a new one, even while this one ends
 
 
 def register(ctx: Any, skip: Callable[[str, Any], bool]) -> None:

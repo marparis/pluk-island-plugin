@@ -160,21 +160,21 @@ def tick(folder: Path, store: Any, enqueue: Callable[[dict[str, Any]], Any], now
 
 
 _watch: Optional[threading.Thread] = None
-_stop = threading.Event()
+_stop = threading.Event()  # the running thread's own: a new thread gets a new one
 
 
 def start_watch(enqueue: Callable[[dict[str, Any]], Any]) -> None:
     """Looks every WATCH_S at one small file; nothing else, and nothing at all while no call waits."""
-    global _watch
+    global _watch, _stop
     if _watch is not None and _watch.is_alive():
         return
-    _stop.clear()
+    stop = _stop = threading.Event()
 
     def run() -> None:
         from .hooks import CALLS_PER_DAY
         from .store import Store
 
-        while not _stop.wait(WATCH_S):
+        while not stop.wait(WATCH_S):
             try:
                 store = Store()
                 tick(store.folder, store, enqueue, time.time(), CALLS_PER_DAY)
@@ -186,4 +186,6 @@ def start_watch(enqueue: Callable[[dict[str, Any]], Any]) -> None:
 
 
 def stop_watch() -> None:
+    global _watch
     _stop.set()
+    _watch = None  # a start that follows at once starts a new one, even while this one ends

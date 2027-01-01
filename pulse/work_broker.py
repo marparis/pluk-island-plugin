@@ -596,6 +596,25 @@ class Broker:
                                                     "request_id": request_id})
         return bool(answer.get("resolved"))
 
+    def questions(self, session_id: str) -> list[dict]:
+        """The questions (the clarify tool's) a live session waits on, as Hermes 1.0's authority lists them; none on
+        the TUI gateway, whose own queue answers them."""
+        if not on_authority(self.api) or session_id not in self._authority_session_ids():
+            return []
+        snapshot = self._snapshot(session_id)
+        prompts = snapshot.get("prompts")
+        return [{**prompt, "session_id": str(snapshot.get("session_id") or session_id)}
+                for prompt in (prompts if isinstance(prompts, list) else [])
+                if isinstance(prompt, dict) and prompt.get("kind") == "clarify" and isinstance(prompt.get("prompt_id"), str)
+                and type(prompt.get("execution_generation")) is int]
+
+    def answer_question(self, prompt: dict, answer: str) -> bool:
+        """Answers one of ``questions`` (``clarify.respond``), in the turn that asked it. False when it's no longer waiting."""
+        answered = self._dispatch("clarify.respond", {
+            "session_id": prompt["session_id"], "execution_generation": prompt["execution_generation"],
+            "prompt_id": prompt["prompt_id"], "answer": answer})
+        return str(answered.get("status") or "").lower() == "resolved"
+
     def wake(self, chat_id: str, text: str) -> str:
         """A hidden, queued turn into this bot's Bot Chat, the way Pulse
         sends its turns: reopened through the method table with nothing

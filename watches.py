@@ -12,7 +12,6 @@ cron functions (cron/jobs.py, its lock).
 from __future__ import annotations
 
 import logging
-import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -24,7 +23,6 @@ SLOW_AFTER = 5
 PAUSE_AFTER = 14
 MAX_EVERY_MIN = 24 * 60
 PAUSE_REASON = "PLUK: nothing found 14 times in a row"
-_CRON_SESSION = re.compile(r"^cron_([A-Za-z0-9]{4,64})_")
 
 
 def job_of(session_id: Any) -> str:

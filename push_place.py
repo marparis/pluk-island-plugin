@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -26,7 +25,6 @@ logger = logging.getLogger(__name__)
 
 MAX_CHARS = 60
 MAX_HOPS = 32
-_CRON_SESSION = re.compile(r"^cron_([A-Za-z0-9]{4,64})_")
 
 
 def _home() -> Optional[Path]:
